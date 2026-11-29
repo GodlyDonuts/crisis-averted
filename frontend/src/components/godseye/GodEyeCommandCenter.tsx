@@ -24,6 +24,7 @@ import { evaluateWatchRules } from "@/lib/watchRules";
 import { measureIncidentTemporalCoverage } from "@/lib/incidentTime";
 import { buildAnalystExportArtifacts, buildShareablePermalink, type AnalystExportArtifacts } from "@/lib/analystExport";
 import { CONVERGENCE_DISCLAIMER } from "@/lib/domainConvergence";
+import { resolveLayerFreshnessStatuses, summarizeLayerFreshness } from "@/lib/snapshotFreshness";
 import {
   DEFAULT_OPERATOR_LAYERS,
   type OperatorCameraUrlState,
@@ -117,6 +118,7 @@ export default function GodEyeCommandCenter() {
   const [sourcePanelOpen, setSourcePanelOpen] = useState(false);
   const [globeUnavailable, setGlobeUnavailable] = useState(false);
   const [reducedEffects, setReducedEffects] = useState(false);
+  const [freshnessNowMs, setFreshnessNowMs] = useState<number | null>(null);
   const globeRenderStatusStore = useGlobeRenderStatusStore();
   const [theaterPanelOpen, setTheaterPanelOpen] = useState(true);
   const [incidentPanelOpen, setIncidentPanelOpen] = useState(true);
@@ -141,6 +143,15 @@ export default function GodEyeCommandCenter() {
       }
     }, 0);
     return () => window.clearTimeout(timeout);
+  }, []);
+
+  useEffect(() => {
+    const update = () => setFreshnessNowMs(Date.now());
+    update();
+    const interval = window.setInterval(() => {
+      if (!document.hidden) update();
+    }, 30_000);
+    return () => window.clearInterval(interval);
   }, []);
 
   // Legacy ?mode=satellite links are interpreted by the versioned operator-state
@@ -691,6 +702,17 @@ export default function GodEyeCommandCenter() {
     };
   }, [tourActive, focusCamera]);
 
+  const layerFreshness = useMemo(() => resolveLayerFreshnessStatuses({
+    snapshot: osintSnapshot,
+    runtime: osintRuntime,
+    nowMs: freshnessNowMs,
+    conflictSource: source,
+    conflictLoading: loading,
+    conflictError: error,
+    conflictLastUpdated: lastUpdated,
+    conflictEventCount: events.length,
+  }), [osintSnapshot, osintRuntime, freshnessNowMs, source, loading, error, lastUpdated, events.length]);
+  const layerFreshnessSummary = useMemo(() => summarizeLayerFreshness(layerFreshness), [layerFreshness]);
   const osintStatus = describeOsintRuntime(osintRuntime);
   const snapshotReadyForExport = osintRuntime.complete && !osintRuntime.evidencePending;
 
@@ -703,6 +725,7 @@ export default function GodEyeCommandCenter() {
           militaryAircraft={osintSnapshot.militaryAircraft}
           naturalEvents={osintSnapshot.naturalEvents}
           selectedEvent={selectedEvent}
+          nowMs={freshnessNowMs}
           onEventSelect={handleEventSelect}
         />
       ) : (
@@ -730,6 +753,8 @@ export default function GodEyeCommandCenter() {
           playbackFrame={globePlaybackFrame}
           reducedMotion={playback.reducedMotion}
           reducedEffects={reducedEffects}
+          nowMs={freshnessNowMs}
+          layerFreshness={layerFreshness}
           selectedMilitaryAircraft={selectedAircraft}
           selectedCivilAircraft={selectedCivilAircraft}
           selectedVessel={selectedVessel}
@@ -778,6 +803,7 @@ export default function GodEyeCommandCenter() {
             conflictError={error}
             lastUpdated={lastUpdated}
             correlation={correlation}
+            layerFreshness={layerFreshness}
             renderStatusStore={globeRenderStatusStore}
             reducedEffects={reducedEffects}
             onReducedEffectsChange={setReducedEffects}
@@ -807,17 +833,18 @@ export default function GodEyeCommandCenter() {
         {selectedEvent ? <TargetLockOverlay event={selectedEvent} /> : null}
 
         {selectedAircraft && !selectedEvent ? (
-          <AircraftDetailPanel aircraft={selectedAircraft} onClose={() => setSelectedAircraft(null)} />
+          <AircraftDetailPanel aircraft={selectedAircraft} nowMs={freshnessNowMs} onClose={() => setSelectedAircraft(null)} />
         ) : null}
 
         {selectedReliefWebRecord && !selectedEvent && !selectedAircraft && !selectedCivilAircraft && !selectedVessel ? (
-          <ReliefWebDetailPanel record={selectedReliefWebRecord} meta={osintSnapshot.reliefwebMeta} onClose={() => setSelectedReliefWebRecord(null)} />
+          <ReliefWebDetailPanel record={selectedReliefWebRecord} meta={osintSnapshot.reliefwebMeta} nowMs={freshnessNowMs} onClose={() => setSelectedReliefWebRecord(null)} />
         ) : null}
 
         {(selectedCivilAircraft || selectedVessel) && !selectedEvent ? (
           <TransportDetailPanel
             aircraft={selectedCivilAircraft}
             vessel={selectedVessel}
+            nowMs={freshnessNowMs}
             onClose={() => { setSelectedCivilAircraft(null); setSelectedVessel(null); }}
           />
         ) : null}
@@ -879,7 +906,7 @@ export default function GodEyeCommandCenter() {
           {incidentPanelOpen ? <ChevronsRight className="h-4 w-4" /> : <ChevronsLeft className="h-4 w-4" />}
         </button>
 
-        <MapLegend />
+        <MapLegend freshnessSummary={layerFreshnessSummary.text} layerFreshness={layerFreshness} />
 
         <ControlDeck
           timeWindow={filters.timeWindow}
@@ -898,6 +925,7 @@ export default function GodEyeCommandCenter() {
           convergenceEvidencePending={convergence.evidencePending}
           snapshotReadyForExport={snapshotReadyForExport}
           snapshotStatusLabel={osintStatus?.message ?? null}
+          layerFreshness={layerFreshness}
           watchOpen={watchOpen}
           watchAlertCount={watchEvaluation.stats.triggeredRuleCount}
           surgeSignalCount={surgeSignalCount}

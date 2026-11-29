@@ -316,15 +316,33 @@ function isoFromMs(value) {
   return Number.isFinite(value) ? new Date(value).toISOString() : null;
 }
 
+function parseTleEpochMs(value) {
+  if (typeof value !== 'string') return null;
+  let text = value.trim();
+  if (/^1\s/.test(text) && text.length >= 32) text = text.slice(18, 32).trim();
+  const match = text.match(/^(\d{2})(\d{3}(?:\.\d+)?)$/);
+  if (!match) return null;
+  const shortYear = Number(match[1]);
+  const year = shortYear >= 57 ? 1900 + shortYear : 2000 + shortYear;
+  const dayOfYear = Number(match[2]);
+  if (!Number.isFinite(dayOfYear) || dayOfYear < 1) return null;
+  const isLeap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  if (dayOfYear >= (isLeap ? 367 : 366)) return null;
+  return Math.round(Date.UTC(year, 0, 1) + (dayOfYear - 1) * 86_400_000);
+}
+
 function recordTimestamp(collection, record) {
   if (!isPlainObject(record)) return null;
   const first = (values) => values.map(parseTimestampMs).find((value) => value !== null) ?? null;
   switch (collection) {
+    case 'militaryAircraft': return first([record.lastContact]);
     case 'aircraft': return first([record.lastContact]);
     case 'vessels': return first([record.timestamp]);
+    case 'satellites': return parseTleEpochMs(record.epoch ?? record.line1);
     case 'news': return first([record.publishedAt]);
     case 'launches': return first([record.net]);
     case 'naturalEvents': return first([record.occurredAt]);
+    case 'gpsInterference': return first([record.observedAt]);
     case 'mapOfWarsEvents': return first([record.ts]);
     case 'cyberVulnerabilities': return first([record.nvd?.retrievedAt, record.epss?.retrievedAt, record.dateAdded]);
     case 'internetOutages': return first([record.until, record.from]);

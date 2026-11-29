@@ -2189,6 +2189,7 @@ try {
 
 try {
   const payload = await getJson('https://api.adsb.lol/v2/mil');
+  const adsbFetchedMs = Date.now();
   result.militaryAircraft = (payload.ac ?? [])
     .filter((a) => Number.isFinite(a.lat) && Number.isFinite(a.lon))
     .slice(0, 420)
@@ -2203,6 +2204,7 @@ try {
       speed: typeof a.gs === 'number' ? a.gs : null,
       track: typeof a.track === 'number' ? a.track : null,
       squawk: a.squawk || null,
+      lastContact: typeof a.seen_pos === 'number' && Number.isFinite(a.seen_pos) && a.seen_pos >= 0 ? new Date(adsbFetchedMs - a.seen_pos * 1000).toISOString() : null,
     }));
   result.sources.militaryAircraft = 'adsb.lol /v2/mil';
   markSource('adsb-lol-military', 'fetched', null, { recordCount: result.militaryAircraft.length });
@@ -2724,6 +2726,8 @@ try {
     return {
       hex, goodAircraft: good, badAircraft: bad, aircraftCount: total, affectedShare,
       level: affectedShare > 0.1 ? 'high' : affectedShare > 0.04 ? 'medium' : 'low',
+      observedAt: latestDate,
+      observedAtResolution: 'day',
     };
   }).filter(Boolean).sort((a, b) => b.affectedShare - a.affectedShare).slice(0, 500);
   result.sources.gpsInterference = `gpsjam.org daily H3 interference (${latestDate})`;

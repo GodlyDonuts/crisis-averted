@@ -2,6 +2,7 @@
 
 import type { ConflictEvent, ConflictTheater, MilitaryAircraft } from "@/types/conflict";
 import { formatRelativeTime, naturalEventColor, SEVERITY_META } from "@/lib/conflictData";
+import { classifyTimestamp, classifyTransportRecords, DOMAIN_FRESHNESS_POLICIES, formatAgeCompact, freshnessVisualTreatment, naturalEventFreshnessPolicy } from "@/lib/freshness";
 import type { OsintNaturalEvent } from "@/types/conflict";
 import { AlertTriangle } from "lucide-react";
 
@@ -11,6 +12,7 @@ interface GlobeFallbackProps {
   militaryAircraft: MilitaryAircraft[];
   naturalEvents: OsintNaturalEvent[];
   selectedEvent: ConflictEvent | null;
+  nowMs?: number | null;
   onEventSelect: (event: ConflictEvent) => void;
 }
 
@@ -22,8 +24,16 @@ function projectY(lat: number) {
   return ((90 - lat) / 180) * 100;
 }
 
-export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, onEventSelect }: GlobeFallbackProps) {
+export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, nowMs = null, onEventSelect }: GlobeFallbackProps) {
   const plottedEvents = events.slice(0, 140);
+  const transport = classifyTransportRecords(
+    militaryAircraft,
+    (item) => item.lastContact ?? null,
+    DOMAIN_FRESHNESS_POLICIES["military-aviation"],
+    nowMs ?? Number.NaN,
+    "military position contact",
+  );
+  const renderableAircraft = transport.entries.filter((entry) => entry.renderPosition);
   return (
     <section className="absolute inset-0 overflow-hidden bg-[#050706] px-4 py-20 text-white" aria-label="Fallback incident map">
       <div className="mx-auto flex h-full max-w-6xl flex-col gap-4">
@@ -32,7 +42,7 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
           <div>
             <h1 className="text-sm font-semibold uppercase tracking-[0.18em] text-amber-100">Non-WebGL operations view</h1>
             <p className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-white/42">
-              GPU globe unavailable. Reporting remains accessible through the projected incident lattice.
+              GPU globe unavailable. Reporting remains accessible through the projected incident lattice. {transport.summary.withheldExpired > 0 ? `${transport.summary.withheldExpired} expired military positions withheld; ` : ""}{transport.summary.stale > 0 ? `${transport.summary.stale} stale last-known positions muted` : "freshness semantics preserved"}
             </p>
           </div>
         </div>
@@ -46,12 +56,18 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
               {theater.name}
             </div>
           ))}
-          {militaryAircraft.slice(0, 80).map((aircraft) => (
-            <div key={aircraft.id} title={`${aircraft.callsign} military aircraft`} className="absolute h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#b8c29a]/55" style={{ left: `${projectX(aircraft.lng)}%`, top: `${projectY(aircraft.lat)}%` }} />
-          ))}
-          {naturalEvents.slice(0, 50).map((event) => (
-            <div key={event.id} title={event.title} className="absolute h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-70" style={{ left: `${projectX(event.lng)}%`, top: `${projectY(event.lat)}%`, backgroundColor: naturalEventColor(event) }} />
-          ))}
+          {renderableAircraft.slice(0, 80).map((entry) => {
+            const aircraft = entry.record;
+            const treatment = freshnessVisualTreatment(entry.assessment.state);
+            const age = formatAgeCompact(entry.assessment.ageSeconds);
+            return (
+              <div key={aircraft.id} title={`${aircraft.callsign} military aircraft · ${entry.assessment.stateLabel} · contact age ${age}`} className="absolute h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#b8c29a]/55" style={{ left: `${projectX(aircraft.lng)}%`, top: `${projectY(aircraft.lat)}%`, opacity: treatment.alphaScale }} />
+            );
+          })}
+          {naturalEvents.slice(0, 50).map((event) => {
+            const freshness = classifyTimestamp({ timestamp: event.occurredAt, nowMs: nowMs ?? Number.NaN, policy: naturalEventFreshnessPolicy(event.id), timeLabel: "event time" });
+            return <div key={event.id} title={`${event.title} · event age ${formatAgeCompact(freshness.ageSeconds)}`} className="absolute h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-70" style={{ left: `${projectX(event.lng)}%`, top: `${projectY(event.lat)}%`, backgroundColor: naturalEventColor(event), opacity: 0.7 * freshnessVisualTreatment(freshness.state).alphaScale }} />;
+          })}
           {plottedEvents.map((event) => {
             const selected = selectedEvent?.id === event.id;
             return (

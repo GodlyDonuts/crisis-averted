@@ -2,6 +2,7 @@
 
 import { ExternalLink, HandHeart, X } from "lucide-react";
 import type { ReliefWebIngestionMeta, ReliefWebRecord } from "@/types/conflict";
+import { DOMAIN_FRESHNESS_POLICIES, classifyTimestamp, formatAgeCompact, freshnessAssessmentLine } from "@/lib/freshness";
 
 function formatUtc(value: string | null | undefined): string {
   if (!value) return "not supplied";
@@ -22,8 +23,14 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   return <div className="border-b border-white/7 px-3 py-2 last:border-b-0"><div className="font-mono text-[9px] uppercase tracking-[0.16em] text-white/32">{label}</div><div className="mt-1 text-[12px] leading-relaxed text-white/72">{children}</div></div>;
 }
 
-export function ReliefWebDetailPanel({ record, meta, onClose }: { record: ReliefWebRecord; meta: ReliefWebIngestionMeta | null; onClose: () => void }) {
+export function ReliefWebDetailPanel({ record, meta, nowMs = null, onClose }: { record: ReliefWebRecord; meta: ReliefWebIngestionMeta | null; nowMs?: number | null; onClose: () => void }) {
   const organizations = record.organizations.map((organization) => organization.shortname ?? organization.name).filter(Boolean).join(" · ") || "original source linked from ReliefWeb";
+  const freshness = classifyTimestamp({
+    timestamp: record.publisherTimestamp,
+    nowMs: nowMs ?? Number.NaN,
+    policy: DOMAIN_FRESHNESS_POLICIES["humanitarian-context"],
+    timeLabel: "report metadata time",
+  });
   const disasterTypes = [record.primaryType?.name, ...record.disasterTypes.map((type) => type.name)].filter((value, index, values): value is string => Boolean(value) && values.indexOf(value) === index).join(" · ") || "not supplied";
   const themes = record.themes.map((theme) => theme.name).filter(Boolean).join(" · ") || "not supplied";
   const countries = record.countries.map((country) => `${country.name ?? country.iso3}${country.primary ? " (primary)" : ""}`).join(" · ") || record.primaryCountry?.name || "not supplied";
@@ -48,6 +55,7 @@ export function ReliefWebDetailPanel({ record, meta, onClose }: { record: Relief
           {record.status ? <span className="rounded-sm border border-amber-200/18 bg-amber-300/[0.05] px-1.5 py-0.5 text-amber-100/70">{record.status}</span> : null}
           <span className="rounded-sm border border-teal-200/16 bg-teal-300/[0.045] px-1.5 py-0.5 text-teal-100/66">{record.apiResource}</span>
           {record.format?.name ? <span className="rounded-sm border border-white/10 bg-white/[0.035] px-1.5 py-0.5 text-white/50">{record.format.name}</span> : null}
+          <span className={`rounded-sm border px-1.5 py-0.5 ${freshness.state === "fresh" ? "border-emerald-200/18 bg-emerald-300/[0.045] text-emerald-100/70" : freshness.state === "aging" ? "border-amber-200/18 bg-amber-300/[0.05] text-amber-100/72" : "border-white/12 bg-white/[0.035] text-white/52"}`}>{freshnessAssessmentLine(freshness, "metadata")}</span>
         </div>
         <p className="mt-3 rounded-sm border border-cyan-200/13 bg-cyan-300/[0.035] px-2.5 py-2 text-[11px] leading-relaxed text-cyan-50/62">
           Metadata/index evidence only. This is not a verified incident, casualty report, displacement estimate, or impact footprint. Situational reports, appeals, disaster index entries, and conflict incidents remain distinct categories.
@@ -58,7 +66,7 @@ export function ReliefWebDetailPanel({ record, meta, onClose }: { record: Relief
         <Row label="Countries">{countries}</Row>
         <Row label="Disaster/type metadata">{record.linkedDisasters.map((disaster) => `${disaster.name}${disaster.glide ? ` · GLIDE ${disaster.glide}` : ""}`).join(" · ") || "not linked"}{record.glide ? ` · GLIDE ${record.glide}` : ""}{disasterTypes !== "not supplied" ? ` · ${disasterTypes}` : ""}</Row>
         <Row label="Alert/severity contract">{record.alertMetadata ? `${record.alertMetadata.status} — ${record.alertMetadata.basis}` : "No disaster alert status or humanitarian severity scale supplied; none inferred."}</Row>
-        <Row label="Publisher timestamps">created {formatUtc(record.dates.created)} · changed {formatUtc(record.dates.changed)} · original {formatUtc(record.dates.original)}</Row>
+        <Row label="Publisher timestamps">created {formatUtc(record.dates.created)} · changed {formatUtc(record.dates.changed)} · original {formatUtc(record.dates.original)} · metadata age {formatAgeCompact(freshness.ageSeconds)}</Row>
         <Row label="Themes/languages">{themes} · {record.languages.map((language) => language.name ?? language.code).filter(Boolean).join(" · ") || "language not supplied"}</Row>
         <Row label="Location precision">{record.location ? `${record.location.lat.toFixed(3)}, ${record.location.lng.toFixed(3)} · ReliefWeb country centroid for ${record.location.countryName}` : "No authoritative ReliefWeb centroid available; no coordinate fabricated."}<span className="block text-white/42">{record.coordinateNote}</span></Row>
         <Row label="Ingestion/provenance">{retrieval}<span className="block text-white/42">ReliefWeb API v2, approved build-time appname redacted; serial bounded queries · {meta ? `${meta.ingestedRecordCount} records, ${meta.omittedRecordCount} omitted, ${meta.coordinateAttachedCount} centroid-placed` : "counts unavailable"}</span></Row>

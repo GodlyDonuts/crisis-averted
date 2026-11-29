@@ -297,6 +297,8 @@ export interface MilitaryAircraft {
   speed: number | null;
   track: number | null;
   squawk: string | null;
+  /** Publisher position-contact time derived from seen_pos; null when the feed does not supply it. */
+  lastContact?: string | null;
 }
 
 
@@ -1118,6 +1120,8 @@ export interface GpsInterferenceCell {
   aircraftCount: number;
   affectedShare: number;
   level: "low" | "medium" | "high";
+  observedAt?: string | null;
+  observedAtResolution?: "day" | "instant" | null;
 }
 
 

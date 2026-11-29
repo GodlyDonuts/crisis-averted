@@ -33,6 +33,23 @@ import { degreesLat, degreesLong, eciToGeodetic, gstime, propagate, twoline2satr
 import { classifyAircraftRole, escapeHtml, formatRelativeTime, naturalEventColor, normalizeCategory, normalizeTheaterName, SEVERITY_META } from "@/lib/conflictData";
 import { formatUtcExact, resolveIncidentOccurrenceWindow, type PlaybackMode } from "@/lib/incidentTime";
 import {
+  DOMAIN_FRESHNESS_POLICIES,
+  assessLaunchSchedule,
+  assessOutageWindow,
+  assessTleFreshness,
+  classifyTimestamp,
+  classifyTransportRecords,
+  colorWithFreshness,
+  freshnessAssessmentLine,
+  naturalEventFreshnessPolicy,
+  parseTimestampMs,
+  type FreshnessAssessment,
+  type FreshnessState,
+  type RetentionKind,
+  type TransportRecordAssessment,
+} from "@/lib/freshness";
+import type { LayerFreshnessStatusMap } from "@/lib/snapshotFreshness";
+import {
   FrameBudgetController,
   accountForCappedLayer,
   accountFromSelection,
@@ -56,6 +73,7 @@ import {
   tagGlobeObject,
   untagGlobeObject,
   viewportRadiusDegreesForDetail,
+  type AdaptiveViewportSelection,
   type BatchedParticleEntry,
   type GodEyeRenderStatus,
   type RenderQualityTier,
@@ -122,6 +140,8 @@ interface GodEyeGlobeProps {
   reducedMotion?: boolean;
   /** Operator-controlled effects reduction. Adaptive frame-budget protection remains active regardless. */
   reducedEffects?: boolean;
+  nowMs?: number | null;
+  layerFreshness?: LayerFreshnessStatusMap | null;
   selectedMilitaryAircraft?: MilitaryAircraft | null;
   selectedCivilAircraft?: OsintAircraft | null;
   selectedVessel?: OsintVessel | null;
@@ -215,6 +235,8 @@ interface BorderPath {
   kind?: "border" | "aircraft" | "gps" | "internetOutage";
   tooltip?: string;
   trackColor?: string;
+  gpsCell?: GpsInterferenceCell;
+  outageMarker?: InternetOutageMarker;
 }
 
 type GeoJsonPosition = [number, number];
@@ -392,6 +414,55 @@ function formatIodaScore(score: number): string {
   return score.toFixed(2);
 }
 
+function freshnessTooltipHtml(assessment: FreshnessAssessment, timeLabel: string): string {
+  const exact = assessment.timestampMs !== null ? ` · ${formatUtcExact(assessment.timestampMs)}` : "";
+  return `<div class="godseye-tooltip__meta godseye-tooltip__freshness godseye-tooltip__freshness--${assessment.state}">${escapeHtml(`${freshnessAssessmentLine(assessment, timeLabel)}${exact}`)}</div>`;
+}
+
+function retentionForLayer(layerFreshness: LayerFreshnessStatusMap | null, key: keyof LayerFreshnessStatusMap): RetentionKind | null {
+  const availability = layerFreshness?.[key]?.availability;
+  if (availability === "preserved") return "preserved";
+  if (availability === "fallback") return "fallback";
+  if (availability === "degraded" || availability === "missing") return "degraded";
+  return null;
+}
+
+function transportPositionLanguage(assessment: FreshnessAssessment): string {
+  if (assessment.state === "fresh") return "current-position report within the domain freshness envelope";
+  if (assessment.state === "aging") return "aging position contact; still shown but not treated as certainly current";
+  if (assessment.state === "stale") return "stale last-known position — not a current-position claim";
+  if (assessment.state === "expired") return "expired position — withheld from the current-position layer";
+  if (assessment.state === "future") return "source timestamp is in the future; position currency cannot be verified";
+  return "position timestamp missing/invalid; currency unknown and no projection is fabricated";
+}
+
+function markerNewestTimestamp(values: unknown[]): number | null {
+  let newest: number | null = null;
+  for (const value of values) {
+    const ms = parseTimestampMs(value);
+    if (ms !== null && (newest === null || ms > newest)) newest = ms;
+  }
+  return newest;
+}
+
+function transportRenderAccount<T extends object>(
+  selection: AdaptiveViewportSelection<T>,
+  sourceTotal: number,
+  entries: readonly TransportRecordAssessment<T>[],
+) {
+  const base = accountFromSelection(selection);
+  const byRecord = new Map(entries.map((entry) => [entry.record, entry]));
+  const renderedEntries = selection.selected.map((record) => byRecord.get(record)).filter((entry): entry is TransportRecordAssessment<T> => Boolean(entry));
+  return {
+    ...base,
+    total: sourceTotal,
+    omitted: Math.max(0, sourceTotal - selection.sourceRendered),
+    expiredWithheld: entries.filter((entry) => !entry.renderPosition).length,
+    staleRetained: renderedEntries.filter((entry) => entry.assessment.state === "stale").length,
+    unknownTime: renderedEntries.filter((entry) => ["missing", "invalid", "future", "unknown"].includes(entry.assessment.state)).length,
+  };
+}
+
 function buildInternetOutageMarkers(outages: IodaInternetOutage[]): InternetOutageMarker[] {
   const groups = new Map<string, InternetOutageMarker>();
   for (const outage of outages) {
@@ -421,16 +492,19 @@ function buildInternetOutageMarkers(outages: IodaInternetOutage[]): InternetOuta
   return [...groups.values()];
 }
 
-function internetOutageTooltip(marker: InternetOutageMarker): string {
+function internetOutageTooltip(marker: InternetOutageMarker, nowMs = Number.NaN): string {
   const location = marker.entityType === "region" && marker.countryName
     ? `${marker.entityName}, ${marker.countryName}`
     : marker.entityName;
   const scope = marker.entityType === "country" ? "COUNTRY-SCOPE CONNECTIVITY EVIDENCE" : "REGION-SCOPE CONNECTIVITY EVIDENCE";
   const detectionLines = marker.events.slice(0, 3).map((event) => {
     const source = `${event.datasource ?? "unknown source"}/${event.method ?? "unknown method"}`;
-    const horizon = event.untilEqualsQueryHorizon ? " · end equals query horizon: recovery/ongoing status unresolved" : "";
+    const horizon = event.untilEqualsQueryHorizon ? " · end equals query horizon" : "";
     const preceding = event.fromBeforeQueryWindow ? " · start precedes requested lookback" : "";
-    return `<div class="godseye-tooltip__meta">${escapeHtml(source)} · ${formatUnixSecondsUtc(event.from)} → ${formatUnixSecondsUtc(event.until)} · IODA score ${formatIodaScore(event.score)}${horizon}${preceding}</div>`;
+    const windowAssessment = Number.isFinite(nowMs)
+      ? ` · ${assessOutageWindow({ from: event.from, until: event.until, untilEqualsQueryHorizon: event.untilEqualsQueryHorizon, nowMs }).text}`
+      : "";
+    return `<div class="godseye-tooltip__meta">${escapeHtml(source)} · ${formatUnixSecondsUtc(event.from)} → ${formatUnixSecondsUtc(event.until)} · IODA score ${formatIodaScore(event.score)}${horizon}${preceding}${escapeHtml(windowAssessment)}</div>`;
   }).join("");
   const additional = marker.events.length > 3
     ? `<div class="godseye-tooltip__meta">+${marker.events.length - 3} additional detection record${marker.events.length - 3 === 1 ? "" : "s"} at this entity</div>`
@@ -456,6 +530,7 @@ function internetOutageReticlePath(marker: InternetOutageMarker): BorderPath {
     intensity: 0,
     kind: "internetOutage" as const,
     tooltip: internetOutageTooltip(marker),
+    outageMarker: marker,
   };
   internetOutageReticleCache.set(marker, path);
   return path;
@@ -522,22 +597,27 @@ function buildGdeltNewsMarkers(mentions: GdeltGeoNewsMention[]): GdeltNewsLocati
   return [...groups.values()];
 }
 
-function gdeltNewsTooltip(marker: GdeltNewsLocationMarker): string {
+function gdeltNewsTooltip(marker: GdeltNewsLocationMarker, nowMs = Number.NaN): string {
   const articleCount = marker.articles.length;
   const articleLines = marker.articles.slice(0, 3).map((mention) => {
     const headline = mention.title ? escapeHtml(mention.title) : `${escapeHtml(mention.domain)} (headline not supplied by feed)`;
+    const timestamp = mention.seenAt ?? mention.slotTime;
+    const timestampMs = parseTimestampMs(timestamp);
     const timing = mention.seenAt
       ? `first seen ${formatRelativeTime(Date.parse(mention.seenAt))}`
       : `captured ${formatRelativeTime(Date.parse(mention.slotTime))} · per-article publication time not supplied`;
+    const exact = timestampMs !== null ? ` · ${formatUtcExact(timestampMs)}` : "";
     const tone = mention.tone !== null ? ` · automated tone ${mention.tone.toFixed(1)}` : "";
     const translated = mention.collection === "machine-translated" ? " · machine-translated" : "";
-    return `<div class="godseye-tooltip__meta">• ${headline} — ${escapeHtml(mention.domain)} · ${timing}${tone}${translated}</div>`;
+    return `<div class="godseye-tooltip__meta">• ${headline} — ${escapeHtml(mention.domain)} · ${timing}${exact}${tone}${translated}</div>`;
   }).join("");
   const additional = articleCount > 3
     ? `<div class="godseye-tooltip__meta">+${articleCount - 3} further article${articleCount - 3 === 1 ? "" : "s"} at this location</div>`
     : "";
   const themeList = marker.themes.map((theme) => theme.toLowerCase().replace(/_/g, " ")).join(", ");
-  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#9fb0c9">CONFLICT-NEWS MEDIA MENTION · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.locationName)}</div><div class="godseye-tooltip__meta">${articleCount} article${articleCount === 1 ? "" : "s"} mention${articleCount === 1 ? "s" : ""} this location within a sentence or two of automated conflict-theme tags (${escapeHtml(themeList)})</div>${articleLines}${additional}<div class="godseye-tooltip__meta">${escapeHtml(GDELT_NEWS_PRECISION_LANGUAGE[marker.coordinatePrecision])}</div><div class="godseye-tooltip__meta">Media-attention geography only: no event is confirmed at this point. GDELT geocoding, translation, and theme tagging are automated and error-prone. Source: GDELT GKG 2.1 feeds · The GDELT Project.</div></div>`;
+  const newest = markerNewestTimestamp(marker.mentions.flatMap((mention) => [mention.seenAt, mention.slotTime]));
+  const freshness = classifyTimestamp({ timestamp: newest, nowMs, policy: DOMAIN_FRESHNESS_POLICIES["media-attention"], timeLabel: "newest media observation" });
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#9fb0c9">CONFLICT-NEWS MEDIA MENTION · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.locationName)}</div><div class="godseye-tooltip__meta">${articleCount} article${articleCount === 1 ? "" : "s"} mention${articleCount === 1 ? "s" : ""} this location within a sentence or two of automated conflict-theme tags (${escapeHtml(themeList)})</div>${freshnessTooltipHtml(freshness, "newest media observation")}${articleLines}${additional}<div class="godseye-tooltip__meta">${escapeHtml(GDELT_NEWS_PRECISION_LANGUAGE[marker.coordinatePrecision])}</div><div class="godseye-tooltip__meta">Media-attention geography only: no event is confirmed at this point. GDELT geocoding, translation, and theme tagging are automated and error-prone. Source: GDELT GKG 2.1 feeds · The GDELT Project.</div></div>`;
 }
 
 
@@ -571,14 +651,18 @@ function buildReliefWebMarkers(records: ReliefWebRecord[]): ReliefWebLocationMar
   return [...groups.values()].sort((a, b) => b.records.length - a.records.length || Date.parse(b.latestTimestamp) - Date.parse(a.latestTimestamp) || a.key.localeCompare(b.key));
 }
 
-function reliefwebTooltip(marker: ReliefWebLocationMarker): string {
+function reliefwebTooltip(marker: ReliefWebLocationMarker, nowMs = Number.NaN): string {
   const lines = marker.records.slice(0, 3).map((record) => {
     const source = record.organizations[0]?.shortname ?? record.organizations[0]?.name ?? "original source linked";
     const status = record.status ? ` · ${escapeHtml(record.status)}` : "";
-    return `<div class="godseye-tooltip__meta">• ${escapeHtml(record.title)} — ${escapeHtml(RELIEFWEB_KIND_LABEL[record.recordKind])}${status} · ${escapeHtml(source)} · ${formatRelativeTime(Date.parse(record.publisherTimestamp))}</div>`;
+    const publisherMs = parseTimestampMs(record.publisherTimestamp);
+    const exact = publisherMs !== null ? ` · ${formatUtcExact(publisherMs)}` : "";
+    return `<div class="godseye-tooltip__meta">• ${escapeHtml(record.title)} — ${escapeHtml(RELIEFWEB_KIND_LABEL[record.recordKind])}${status} · ${escapeHtml(source)} · ${formatRelativeTime(Date.parse(record.publisherTimestamp))}${exact}</div>`;
   }).join("");
   const additional = marker.records.length > 3 ? `<div class="godseye-tooltip__meta">+${marker.records.length - 3} additional ReliefWeb metadata record${marker.records.length - 3 === 1 ? "" : "s"} at this national centroid</div>` : "";
-  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#7dd8d0">HUMANITARIAN INTELLIGENCE · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.countryName)}</div><div class="godseye-tooltip__meta">${marker.records.length} ReliefWeb disaster/report metadata record${marker.records.length === 1 ? "" : "s"} grouped only because they share a country centroid</div>${lines}${additional}<div class="godseye-tooltip__meta">Symbolic ReliefWeb country-centroid placement only — not a report location, incident point, disaster footprint, or verification of impact. Narrative, attachments, and images are deliberately not redistributed; open ReliefWeb for source material.</div></div>`;
+  const newest = markerNewestTimestamp(marker.records.flatMap((record) => [record.publisherTimestamp, record.dates?.changed, record.dates?.created, record.dates?.original]));
+  const freshness = classifyTimestamp({ timestamp: newest, nowMs, policy: DOMAIN_FRESHNESS_POLICIES["humanitarian-context"], timeLabel: "newest report metadata" });
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#7dd8d0">HUMANITARIAN INTELLIGENCE · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.countryName)}</div><div class="godseye-tooltip__meta">${marker.records.length} ReliefWeb disaster/report metadata record${marker.records.length === 1 ? "" : "s"} grouped only because they share a country centroid</div>${freshnessTooltipHtml(freshness, "newest report metadata")}${lines}${additional}<div class="godseye-tooltip__meta">Symbolic ReliefWeb country-centroid placement only — not a report location, incident point, disaster footprint, or verification of impact. Narrative, attachments, and images are deliberately not redistributed; open ReliefWeb for source material.</div></div>`;
 }
 
 function severityPointRadius(event: ConflictEvent, selected: boolean): number {
@@ -696,6 +780,17 @@ function transportTrackPath(
   return path;
 }
 
+function gpsInterferenceTooltip(cell: GpsInterferenceCell, nowMs = Number.NaN): string {
+  const assessment = classifyTimestamp({
+    timestamp: cell.observedAt ?? null,
+    nowMs,
+    policy: DOMAIN_FRESHNESS_POLICIES["gps-interference"],
+    timeLabel: "daily interference-grid date",
+  });
+  const resolution = cell.observedAtResolution === "day" || !cell.observedAtResolution ? "day-resolution publisher date; no intra-day measurement time is supplied" : "publisher timestamp";
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#ff8a00">GPS/GNSS INTERFERENCE</div><div class="godseye-tooltip__title">${Math.round(cell.affectedShare * 100)}% affected aircraft</div><div class="godseye-tooltip__meta">${cell.badAircraft}/${cell.aircraftCount} aircraft reporting interference · gpsjam.org</div>${freshnessTooltipHtml(assessment, "daily interference-grid date")}<div class="godseye-tooltip__meta">${escapeHtml(resolution)}; cell area is aviation-derived measurement evidence, not minute-level interference proof.</div></div>`;
+}
+
 function buildOrbitPosition(radius: number, angle: number, inclination: number): Vector3 {
   return new Vector3(
     radius * Math.cos(angle),
@@ -727,6 +822,8 @@ export default function GodEyeGlobe({
   playbackFrame = null,
   reducedMotion = false,
   reducedEffects = false,
+  nowMs = null,
+  layerFreshness = null,
   selectedMilitaryAircraft = null,
   selectedCivilAircraft = null,
   selectedVessel = null,
@@ -773,6 +870,8 @@ export default function GodEyeGlobe({
   const [frameWindowsCompleted, setFrameWindowsCompleted] = useState(0);
   const qualityTier = reducedEffects ? moreConstrainedTier(runtimeQualityTier, "constrained") : runtimeQualityTier;
   const qualityTierRef = useRef<RenderQualityTier>(qualityTier);
+  const freshnessNowMs = nowMs ?? Number.NaN;
+  const freshnessNowRef = useRef(freshnessNowMs);
 
   useEffect(() => {
     getInitialCameraRef.current = getInitialCamera;
@@ -789,6 +888,10 @@ export default function GodEyeGlobe({
   useEffect(() => {
     reducedEffectsRef.current = reducedEffects;
   }, [reducedEffects]);
+
+  useEffect(() => {
+    freshnessNowRef.current = freshnessNowMs;
+  }, [freshnessNowMs]);
 
   useEffect(() => {
     let active = true;
@@ -924,38 +1027,85 @@ export default function GodEyeGlobe({
       }
     });
   }, [satelliteRecords, orbitTick]);
+  const satelliteParseFailureCount = satellites.length - satelliteRecords.length;
+  const satellitePropagationFailureCount = Math.max(0, satelliteRecords.length - satellitePositions.length);
+  const satelliteIntegrityDropped = satelliteParseFailureCount + satellitePropagationFailureCount;
 
-  const militarySelection = useMemo(() => selectViewportAdaptiveItems(militaryAircraft, {
+  const militaryTransport = useMemo(() => {
+    const result = classifyTransportRecords(
+      militaryAircraft,
+      (item) => item.lastContact ?? null,
+      DOMAIN_FRESHNESS_POLICIES["military-aviation"],
+      freshnessNowMs,
+      "military position contact",
+    );
+    return {
+      ...result,
+      byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+      renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
+    };
+  }, [militaryAircraft, freshnessNowMs]);
+  const civilTransport = useMemo(() => {
+    const result = classifyTransportRecords(
+      aircraft,
+      (item) => item.lastContact,
+      DOMAIN_FRESHNESS_POLICIES["civil-aviation"],
+      freshnessNowMs,
+      "civil position contact",
+    );
+    return {
+      ...result,
+      byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+      renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
+    };
+  }, [aircraft, freshnessNowMs]);
+  const vesselTransport = useMemo(() => {
+    const result = classifyTransportRecords(
+      vessels,
+      (item) => item.timestamp,
+      DOMAIN_FRESHNESS_POLICIES["ais-vessel"],
+      freshnessNowMs,
+      "AIS position report",
+    );
+    return {
+      ...result,
+      byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+      renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
+    };
+  }, [vessels, freshnessNowMs]);
+
+  const militarySelection = useMemo(() => selectViewportAdaptiveItems(militaryTransport.renderableRecords, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
     detailLevel,
     cap: renderProfile.caps.militaryAircraft,
-    preserve: selectedMilitaryAircraft ? [selectedMilitaryAircraft] : [],
+    preserve: selectedMilitaryAircraft && militaryTransport.byRecord.get(selectedMilitaryAircraft)?.renderPosition === true ? [selectedMilitaryAircraft] : [],
     keyOf: (item) => item.id,
-  }), [militaryAircraft, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.militaryAircraft, selectedMilitaryAircraft]);
-  const civilAircraftSelection = useMemo(() => selectViewportAdaptiveItems(aircraft, {
+  }), [militaryTransport, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.militaryAircraft, selectedMilitaryAircraft]);
+  const civilAircraftSelection = useMemo(() => selectViewportAdaptiveItems(civilTransport.renderableRecords, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
     detailLevel,
     cap: renderProfile.caps.civilAircraft,
-    preserve: selectedCivilAircraft ? [selectedCivilAircraft] : [],
+    preserve: selectedCivilAircraft && civilTransport.byRecord.get(selectedCivilAircraft)?.renderPosition === true ? [selectedCivilAircraft] : [],
     keyOf: (item) => item.id,
-  }), [aircraft, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.civilAircraft, selectedCivilAircraft]);
-  const vesselSelection = useMemo(() => selectViewportAdaptiveItems(vessels, {
+  }), [civilTransport, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.civilAircraft, selectedCivilAircraft]);
+  const vesselSelection = useMemo(() => selectViewportAdaptiveItems(vesselTransport.renderableRecords, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
     detailLevel,
     cap: renderProfile.caps.vessels,
-    preserve: selectedVessel ? [selectedVessel] : [],
+    preserve: selectedVessel && vesselTransport.byRecord.get(selectedVessel)?.renderPosition === true ? [selectedVessel] : [],
     keyOf: (item) => item.id,
-  }), [vessels, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.vessels, selectedVessel]);
+  }), [vesselTransport, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.vessels, selectedVessel]);
 
   const aircraftTracks = useMemo(() => {
-    const selected = militarySelection.selected;
+    const selected = militarySelection.selected.filter((item) => militaryTransport.byRecord.get(item)?.projectTrack === true);
     const wasmTracks = wasmCore?.aircraftTrackGeometry(selected);
     if (!wasmTracks) {
       return selected.flatMap((item) => {
-        const path = transportTrackPath(item, item, "PROJECTED MILITARY TRACK", "#b8c29a", renderProfile.trackSampleCount, 70, 0.28, item.callsign);
+        const state = militaryTransport.byRecord.get(item)?.assessment.state ?? "unknown";
+        const path = transportTrackPath(item, item, "PROJECTED MILITARY TRACK", "#b8c29a", renderProfile.trackSampleCount, 70, 0.28, item.callsign, `short-horizon dead reckoning from ${state} contact`);
         return path ? [path] : [];
       });
     }
@@ -969,7 +1119,8 @@ export default function GodEyeGlobe({
         forOwner = new Map();
         wasmTrackPathCache.set(item, forOwner);
       }
-      const cacheKey = String(renderProfile.trackSampleCount);
+      const state = militaryTransport.byRecord.get(item)?.assessment.state ?? "unknown";
+      const cacheKey = `${renderProfile.trackSampleCount}|${state}`;
       const cached = forOwner.get(cacheKey);
       if (cached) return [cached];
       const path: BorderPath = {
@@ -977,21 +1128,23 @@ export default function GodEyeGlobe({
         intensity: 0,
         kind: "aircraft" as const,
         trackColor: "#b8c29a",
-        tooltip: `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#b8c29a">PROJECTED MILITARY TRACK</div><div class="godseye-tooltip__title">${escapeHtml(item.callsign)}</div><div class="godseye-tooltip__meta">${Math.round(item.speed ?? 0)} kt · ${Math.round(item.track ?? 0)}° · Rust/WASM dead reckoning</div></div>`,
+        tooltip: `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#b8c29a">PROJECTED MILITARY TRACK</div><div class="godseye-tooltip__title">${escapeHtml(item.callsign)}</div><div class="godseye-tooltip__meta">${Math.round(item.speed ?? 0)} kt · ${Math.round(item.track ?? 0)}° · Rust/WASM dead reckoning from ${state} contact</div></div>`,
       };
       forOwner.set(cacheKey, path);
       return [path];
     });
-  }, [militarySelection, wasmCore, renderProfile.trackSampleCount]);
-  const civilAircraftTracks = useMemo(() => civilAircraftSelection.selected.flatMap((item) => {
-    const path = transportTrackPath(item, item, "PROJECTED CIVIL AVIATION TRACK", "#9fb7a8", renderProfile.trackSampleCount, 90, 0.2, item.callsign);
+  }, [militarySelection, militaryTransport, wasmCore, renderProfile.trackSampleCount]);
+  const civilAircraftTracks = useMemo(() => civilAircraftSelection.selected.filter((item) => civilTransport.byRecord.get(item)?.projectTrack === true).flatMap((item) => {
+    const state = civilTransport.byRecord.get(item)?.assessment.state ?? "unknown";
+    const path = transportTrackPath(item, item, "PROJECTED CIVIL AVIATION TRACK", "#9fb7a8", renderProfile.trackSampleCount, 90, 0.2, item.callsign, `short-horizon dead reckoning from ${state} contact`);
     return path ? [path] : [];
-  }), [civilAircraftSelection, renderProfile.trackSampleCount]);
-  const vesselTracks = useMemo(() => vesselSelection.selected.flatMap((item) => {
+  }), [civilAircraftSelection, civilTransport, renderProfile.trackSampleCount]);
+  const vesselTracks = useMemo(() => vesselSelection.selected.filter((item) => vesselTransport.byRecord.get(item)?.projectTrack === true).flatMap((item) => {
     const input = { lat: item.lat, lng: item.lng, track: item.course, speed: item.speed };
-    const path = transportTrackPath(item, input, "PROJECTED VESSEL TRACK", "#7da6a1", renderProfile.trackSampleCount, 3, 3.5, item.name);
+    const state = vesselTransport.byRecord.get(item)?.assessment.state ?? "unknown";
+    const path = transportTrackPath(item, input, "PROJECTED VESSEL TRACK", "#7da6a1", renderProfile.trackSampleCount, 3, 3.5, item.name, `short-horizon dead reckoning from ${state} AIS report`);
     return path ? [path] : [];
-  }), [vesselSelection, renderProfile.trackSampleCount]);
+  }), [vesselSelection, vesselTransport, renderProfile.trackSampleCount]);
 
   // Each cell's reticle path is built once per snapshot and carried on the center record, so
   // viewport re-selection never rebuilds unchanged h3 boundary geometry in the shared paths layer.
@@ -1003,7 +1156,8 @@ export default function GodEyeGlobe({
       points: ring.map(([pointLat, pointLng]) => [pointLat, pointLng, 0.0065] as [number, number, number]),
       intensity: cell.affectedShare,
       kind: "gps" as const,
-      tooltip: `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#ff8a00">GPS/GNSS INTERFERENCE</div><div class="godseye-tooltip__title">${Math.round(cell.affectedShare * 100)}% affected aircraft</div><div class="godseye-tooltip__meta">${cell.badAircraft}/${cell.aircraftCount} aircraft reporting interference · gpsjam.org</div></div>`,
+      tooltip: gpsInterferenceTooltip(cell),
+      gpsCell: cell,
     };
     return { ...cell, lat, lng, path };
   }), [gpsInterference]);
@@ -1061,6 +1215,15 @@ export default function GodEyeGlobe({
   }), [launches, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.launches]);
   const signalArcSelection = useMemo(() => buildSignalArcs(events, theaters, selectedTheater, renderProfile.caps.signalArcs), [events, theaters, selectedTheater, renderProfile.caps.signalArcs]);
   const signalArcs = signalArcSelection.arcs;
+  const militaryRetention = retentionForLayer(layerFreshness, "aircraft");
+  const civilRetention = retentionForLayer(layerFreshness, "civilAviation");
+  const vesselRetention = retentionForLayer(layerFreshness, "maritime");
+  const orbitalRetention = retentionForLayer(layerFreshness, "orbitalAssets");
+  const environmentalRetention = retentionForLayer(layerFreshness, "environmental");
+  const gpsRetention = retentionForLayer(layerFreshness, "gpsInterference");
+  const internetOutageRetention = retentionForLayer(layerFreshness, "internetOutages");
+  const gdeltRetention = retentionForLayer(layerFreshness, "gdeltGeoNews");
+  const reliefwebRetention = retentionForLayer(layerFreshness, "reliefwebHumanitarian");
 
   // Load country boundaries locally once.
   useEffect(() => {
@@ -1409,38 +1572,46 @@ export default function GodEyeGlobe({
         if ((point as GlobePointObject).objectKind === "aircraft") {
           const aircraft = point as MilitaryAircraft;
           const role = classifyAircraftRole(aircraft.aircraftType);
-          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${role.color}">${role.label.toUpperCase()}</div><div class="godseye-tooltip__title">${escapeHtml(aircraft.callsign)}</div><div class="godseye-tooltip__meta">${escapeHtml(aircraft.aircraftType || "Unknown type")} · ${aircraft.altitude ? `${aircraft.altitude.toLocaleString()} ft` : "altitude unknown"} · ADSB.lol</div></div>`;
+          const freshness = classifyTimestamp({ timestamp: aircraft.lastContact ?? null, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["military-aviation"], timeLabel: "position contact" });
+          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${role.color}">${role.label.toUpperCase()}</div><div class="godseye-tooltip__title">${escapeHtml(aircraft.callsign)}</div><div class="godseye-tooltip__meta">${escapeHtml(aircraft.aircraftType || "Unknown type")} · ${aircraft.altitude ? `${aircraft.altitude.toLocaleString()} ft` : "altitude unknown"} · ADSB.lol</div>${freshnessTooltipHtml(freshness, "position contact")}<div class="godseye-tooltip__meta">${escapeHtml(transportPositionLanguage(freshness))}; dead-reckoning track projections are shown only for fresh/aging contacts.</div></div>`;
         }
         if ((point as GlobePointObject).objectKind === "civilAircraft") {
           const item = point as OsintAircraft;
-          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#9fb7a8">${escapeHtml(item.operatorClass.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(item.callsign)}</div><div class="godseye-tooltip__meta">${escapeHtml(item.originCountry || "Unknown origin")} · ${item.altitude ? `${item.altitude.toLocaleString()} ft` : "altitude unknown"} · ${item.speed ? `${item.speed} kt` : "speed unknown"} · contact ${item.lastContact ? formatRelativeTime(Date.parse(item.lastContact)) : "unknown"} · OpenSky</div></div>`;
+          const freshness = classifyTimestamp({ timestamp: item.lastContact, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["civil-aviation"], timeLabel: "position contact" });
+          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#9fb7a8">${escapeHtml(item.operatorClass.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(item.callsign)}</div><div class="godseye-tooltip__meta">${escapeHtml(item.originCountry || "Unknown origin")} · ${item.altitude ? `${item.altitude.toLocaleString()} ft` : "altitude unknown"} · ${item.speed ? `${item.speed} kt` : "speed unknown"} · OpenSky</div>${freshnessTooltipHtml(freshness, "position contact")}<div class="godseye-tooltip__meta">${escapeHtml(transportPositionLanguage(freshness))}; dead-reckoning track projections are shown only for fresh/aging contacts.</div></div>`;
         }
         if ((point as GlobePointObject).objectKind === "vessel") {
           const vessel = point as OsintVessel;
-          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#7da6a1">${escapeHtml(vessel.vesselClass.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(vessel.name)}</div><div class="godseye-tooltip__meta">MMSI ${vessel.mmsi} · ${vessel.speed != null ? `${vessel.speed.toFixed(1)} kt` : "speed unknown"} · ${escapeHtml(vessel.destination || "destination unavailable")} · reported ${vessel.timestamp ? formatRelativeTime(Date.parse(vessel.timestamp)) : "unknown"} · Digitraffic AIS</div></div>`;
+          const freshness = classifyTimestamp({ timestamp: vessel.timestamp, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["ais-vessel"], timeLabel: "AIS position report" });
+          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#7da6a1">${escapeHtml(vessel.vesselClass.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(vessel.name)}</div><div class="godseye-tooltip__meta">MMSI ${vessel.mmsi} · ${vessel.speed != null ? `${vessel.speed.toFixed(1)} kt` : "speed unknown"} · ${escapeHtml(vessel.destination || "destination unavailable")} · AIS</div>${freshnessTooltipHtml(freshness, "AIS position report")}<div class="godseye-tooltip__meta">${escapeHtml(transportPositionLanguage(freshness))}; dead-reckoning track projections are shown only for fresh/aging reports.</div></div>`;
         }
         if ((point as GlobePointObject).objectKind === "satellite") {
           const satellite = point as OsintSatellite & { altitudeKm: number };
-          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#d8c77f">TRACKED ORBITAL OBJECT</div><div class="godseye-tooltip__title">${escapeHtml(satellite.name)}</div><div class="godseye-tooltip__meta">NORAD ${satellite.catalogNumber} · ${Math.round(satellite.altitudeKm).toLocaleString()} km · ${escapeHtml(satellite.group)} · CelesTrak TLE propagated client-side</div></div>`;
+          const tle = assessTleFreshness(satellite.epoch ?? satellite.line1, freshnessNowMs);
+          const epochExact = tle.epochMs !== null ? ` · epoch ${formatUtcExact(tle.epochMs)}` : "";
+          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#d8c77f">TRACKED ORBITAL OBJECT</div><div class="godseye-tooltip__title">${escapeHtml(satellite.name)}</div><div class="godseye-tooltip__meta">NORAD ${satellite.catalogNumber} · ${Math.round(satellite.altitudeKm).toLocaleString()} km · ${escapeHtml(satellite.group)} · CelesTrak TLE propagated client-side${epochExact}</div>${freshnessTooltipHtml(tle.assessment, "TLE epoch")}<div class="godseye-tooltip__meta">${escapeHtml(tle.propagationText)}. Position shown is model-derived ephemeris context, never a measured satellite position.</div></div>`;
         }
         if ((point as GlobePointObject).objectKind === "launch") {
           const launch = point as OsintLaunch;
-          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#bf5af2">UPCOMING LAUNCH</div><div class="godseye-tooltip__title">${escapeHtml(launch.name)}</div><div class="godseye-tooltip__meta">${escapeHtml(launch.provider || "Unknown provider")} · ${escapeHtml(launch.location || "Unknown pad")}</div></div>`;
+          const schedule = assessLaunchSchedule(launch.net, freshnessNowMs);
+          const netMs = parseTimestampMs(launch.net);
+          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#bf5af2">UPCOMING LAUNCH</div><div class="godseye-tooltip__title">${escapeHtml(launch.name)}</div><div class="godseye-tooltip__meta">${escapeHtml(launch.provider || "Unknown provider")} · ${escapeHtml(launch.location || "Unknown pad")}${netMs !== null ? ` · NET ${formatUtcExact(netMs)}` : ""}</div><div class="godseye-tooltip__meta godseye-tooltip__freshness">${escapeHtml(schedule.text)}</div></div>`;
         }
         if ((point as GlobePointObject).objectKind === "natural") {
           const naturalEvent = point as OsintNaturalEvent;
           const color = naturalEventColor(naturalEvent);
-          const sourceLabel = naturalEvent.id.startsWith("gdacs-") ? "GDACS" : naturalEvent.id.startsWith("usgs-") ? "USGS" : "NASA EONET";
-          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${color}">${escapeHtml(naturalEvent.category.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(naturalEvent.title)}</div><div class="godseye-tooltip__meta">${naturalEvent.magnitude ? `${naturalEvent.magnitude}${naturalEvent.magnitudeUnit || ""} · ` : ""}${sourceLabel}</div></div>`;
+          const sourceLabel = naturalEvent.id.startsWith("gdacs-") ? "GDACS" : naturalEvent.id.startsWith("usgs-") ? "USGS" : naturalEvent.id.toLowerCase().startsWith("noaa-") ? "NOAA/NWS" : naturalEvent.id.toLowerCase().startsWith("firms-") ? "NASA FIRMS" : "NASA EONET";
+          const freshness = classifyTimestamp({ timestamp: naturalEvent.occurredAt, nowMs: freshnessNowMs, policy: naturalEventFreshnessPolicy(naturalEvent.id), timeLabel: "event time" });
+          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${color}">${escapeHtml(naturalEvent.category.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(naturalEvent.title)}</div><div class="godseye-tooltip__meta">${naturalEvent.magnitude ? `${naturalEvent.magnitude}${naturalEvent.magnitudeUnit || ""} · ` : ""}${sourceLabel}</div>${freshnessTooltipHtml(freshness, "event time")}<div class="godseye-tooltip__meta">Event time is occurrence/update time for a fixed environmental record; it is not feed retrieval time and older fixed events are not extrapolated.</div></div>`;
         }
         if ((point as GlobePointObject).objectKind === "internetOutage") {
-          return internetOutageTooltip(point as InternetOutageMarker);
+          return internetOutageTooltip(point as InternetOutageMarker, freshnessNowMs);
         }
         if ((point as GlobePointObject).objectKind === "gdeltNews") {
-          return gdeltNewsTooltip(point as GdeltNewsLocationMarker);
+          return gdeltNewsTooltip(point as GdeltNewsLocationMarker, freshnessNowMs);
         }
         if ((point as GlobePointObject).objectKind === "reliefweb") {
-          return reliefwebTooltip(point as ReliefWebLocationMarker);
+          return reliefwebTooltip(point as ReliefWebLocationMarker, freshnessNowMs);
         }
         const conflictEvent = point as ConflictEvent;
         const severity = SEVERITY_META[conflictEvent.severity];
@@ -1461,7 +1632,7 @@ export default function GodEyeGlobe({
             ${corroboration}
           </div>
         `;
-      }, [playbackFrame]);
+      }, [playbackFrame, freshnessNowMs]);
   // Selection callbacks receive the original source records, never the render-tagged copies:
   // parents store selections in workspace state, where a tagged copy would defeat viewport
   // preservation matching and leak rendering artifacts into inspection, permalink, and export flows.
@@ -1520,11 +1691,12 @@ export default function GodEyeGlobe({
   // memoized border geometry, weak-cached track/reticle wrappers — and (2) the digest is skipped
   // entirely when the applied array is element-identical, so camera density recomputation that
   // does not change path membership costs zero geometry work.
-  const pathsAppliedRef = useRef<{ globe: GlobeInstance; paths: BorderPath[]; resolution: number; transition: number } | null>(null);
+  const pathsAppliedRef = useRef<{ globe: GlobeInstance; paths: BorderPath[]; resolution: number; transition: number; freshnessEpoch: number; gpsRetention: RetentionKind | null; internetOutageRetention: RetentionKind | null } | null>(null);
   useEffect(() => {
     const globe = globeRef.current;
     if (!globe) return;
 
+    const freshnessEpoch = Number.isFinite(freshnessNowMs) ? Math.floor(freshnessNowMs / 900_000) : 0;
     const activePaths = [
       ...(layers.borders ? borderPaths : []),
       ...(layers.aircraft ? aircraftTracks : []),
@@ -1541,12 +1713,15 @@ export default function GodEyeGlobe({
       && last.globe === globe
       && last.resolution === resolution
       && last.transition === transition
+      && last.freshnessEpoch === freshnessEpoch
+      && last.gpsRetention === gpsRetention
+      && last.internetOutageRetention === internetOutageRetention
       && last.paths.length === activePaths.length
       && last.paths.every((path, index) => path === activePaths[index])
     ) {
       return;
     }
-    pathsAppliedRef.current = { globe, paths: activePaths, resolution, transition };
+    pathsAppliedRef.current = { globe, paths: activePaths, resolution, transition, freshnessEpoch, gpsRetention, internetOutageRetention };
 
     if (activePaths.length > 0) {
       globe
@@ -1555,15 +1730,25 @@ export default function GodEyeGlobe({
         .pathPointLat((point) => (point as [number, number, number])[0])
         .pathPointLng((point) => (point as [number, number, number])[1])
         .pathPointAlt((point) => (point as [number, number, number])[2])
-        .pathLabel((path: object) => (path as BorderPath).tooltip ?? "")
+        .pathLabel((path: object) => {
+          const border = path as BorderPath;
+          if (border.gpsCell) return gpsInterferenceTooltip(border.gpsCell, freshnessNowRef.current);
+          if (border.outageMarker) return internetOutageTooltip(border.outageMarker, freshnessNowRef.current);
+          return border.tooltip ?? "";
+        })
         .pathColor((path: object) => {
           const border = path as BorderPath;
           if (border.kind === "gps") {
-            if (border.intensity > 0.1) return "rgba(255,45,85,0.5)";
-            if (border.intensity > 0.04) return "rgba(255,138,0,0.36)";
-            return "rgba(255,209,102,0.24)";
+            const baseHex = border.intensity > 0.1 ? "#ff2d55" : border.intensity > 0.04 ? "#ff8a00" : "#ffd166";
+            const baseAlpha = border.intensity > 0.1 ? 0.5 : border.intensity > 0.04 ? 0.36 : 0.24;
+            const assessment = classifyTimestamp({ timestamp: border.gpsCell?.observedAt ?? null, nowMs: freshnessNowRef.current, policy: DOMAIN_FRESHNESS_POLICIES["gps-interference"], timeLabel: "daily interference-grid date" });
+            return colorWithFreshness(baseHex, assessment.state, baseAlpha, gpsRetention);
           }
-          if (border.kind === "internetOutage") return "rgba(117,189,209,0.42)";
+          if (border.kind === "internetOutage") {
+            const newest = markerNewestTimestamp(border.outageMarker?.events.flatMap((event) => [event.until, event.from]) ?? []);
+            const assessment = classifyTimestamp({ timestamp: newest, nowMs: freshnessNowRef.current, policy: DOMAIN_FRESHNESS_POLICIES["connectivity-outage"], timeLabel: "outage-window end" });
+            return colorWithFreshness("#75bdd1", assessment.state, 0.42, internetOutageRetention);
+          }
           if (border.kind === "aircraft") return ["rgba(184,194,154,0)", border.trackColor ? `${border.trackColor}57` : "rgba(184,194,154,0.34)"];
           return border.intensity > 0.08
             ? `rgba(255,96,110,${0.13 + border.intensity * 0.18})`
@@ -1576,7 +1761,7 @@ export default function GodEyeGlobe({
       globe.pathsData([]);
     }
 
-  }, [layers.borders, layers.aircraft, layers.civilAviation, layers.maritime, layers.gpsInterference, layers.internetOutages, borderPaths, aircraftTracks, civilAircraftTracks, vesselTracks, gpsInterferencePaths, internetOutagePaths, renderProfile.pathResolution, transitionMs, visualMode]);
+  }, [layers.borders, layers.aircraft, layers.civilAviation, layers.maritime, layers.gpsInterference, layers.internetOutages, borderPaths, aircraftTracks, civilAircraftTracks, vesselTracks, gpsInterferencePaths, internetOutagePaths, renderProfile.pathResolution, transitionMs, visualMode, freshnessNowMs, gpsRetention, internetOutageRetention]);
 
   // Alert rings are independently capped and can be slowed or made static by the frame budget.
   useEffect(() => {
@@ -1727,7 +1912,38 @@ export default function GodEyeGlobe({
       .pointLat("lat")
       .pointLng("lng")
       .pointAltitude((point) => globeObjectAltitude(point as GlobePointObject))
-      .pointColor((point: object) => (point as GlobePointObject).objectKind === "launch" ? "#bf5af2" : (point as GlobePointObject).objectKind === "internetOutage" ? ((point as InternetOutageMarker).entityType === "country" ? "#75bdd1" : "#548498") : (point as GlobePointObject).objectKind === "gdeltNews" ? (GDELT_NEWS_PRECISION_RANK[(point as GdeltNewsLocationMarker).coordinatePrecision] === 2 ? "#9fb0c9" : "#6d7a91") : (point as GlobePointObject).objectKind === "reliefweb" ? RELIEFWEB_KIND_COLOR[(point as ReliefWebLocationMarker).dominantKind] : (point as GlobePointObject).objectKind === "natural" ? naturalEventColor(point as OsintNaturalEvent) : pointColor(point as ConflictEvent))
+      .pointColor((point: object) => {
+        const object = point as GlobePointObject;
+        if (object.objectKind === "launch") {
+          const schedule = assessLaunchSchedule(object.net, freshnessNowMs);
+          const state: FreshnessState = schedule.phase === "scheduled"
+            ? "fresh"
+            : schedule.phase === "net-passed"
+              ? classifyTimestamp({ timestamp: object.net, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["space-launch"], timeLabel: "NET schedule" }).state
+              : schedule.phase === "invalid" ? "invalid" : "unknown";
+          return colorWithFreshness("#bf5af2", state, 0.95, orbitalRetention);
+        }
+        if (object.objectKind === "internetOutage") {
+          const newest = markerNewestTimestamp(object.events.flatMap((event) => [event.until, event.from]));
+          const assessment = classifyTimestamp({ timestamp: newest, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["connectivity-outage"], timeLabel: "outage-window end" });
+          return colorWithFreshness(object.entityType === "country" ? "#75bdd1" : "#548498", assessment.state, 0.95, internetOutageRetention);
+        }
+        if (object.objectKind === "gdeltNews") {
+          const newest = markerNewestTimestamp(object.mentions.flatMap((mention) => [mention.seenAt, mention.slotTime]));
+          const assessment = classifyTimestamp({ timestamp: newest, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["media-attention"], timeLabel: "media observation" });
+          return colorWithFreshness(GDELT_NEWS_PRECISION_RANK[object.coordinatePrecision] === 2 ? "#9fb0c9" : "#6d7a91", assessment.state, 0.95, gdeltRetention);
+        }
+        if (object.objectKind === "reliefweb") {
+          const newest = markerNewestTimestamp(object.records.flatMap((record) => [record.publisherTimestamp, record.dates?.changed, record.dates?.created, record.dates?.original]));
+          const assessment = classifyTimestamp({ timestamp: newest, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["humanitarian-context"], timeLabel: "report metadata time" });
+          return colorWithFreshness(RELIEFWEB_KIND_COLOR[object.dominantKind], assessment.state, 0.95, reliefwebRetention);
+        }
+        if (object.objectKind === "natural") {
+          const assessment = classifyTimestamp({ timestamp: object.occurredAt, nowMs: freshnessNowMs, policy: naturalEventFreshnessPolicy(object.id), timeLabel: "event time" });
+          return colorWithFreshness(naturalEventColor(object), assessment.state, 0.95, environmentalRetention);
+        }
+        return pointColor(object as ConflictEvent);
+      })
       .pointRadius((point) => (point as GlobePointObject).objectKind === "launch" ? 0.074 : (point as GlobePointObject).objectKind === "internetOutage" ? ((point as InternetOutageMarker).entityType === "country" ? 0.066 : 0.047) : (point as GlobePointObject).objectKind === "gdeltNews" ? Math.min(0.074, 0.032 + Math.log1p((point as GdeltNewsLocationMarker).articles.length) * 0.014) : (point as GlobePointObject).objectKind === "reliefweb" ? Math.min(0.082, 0.038 + Math.log1p((point as ReliefWebLocationMarker).records.length) * 0.016 + ((point as ReliefWebLocationMarker).dominantKind === "disaster" ? 0.01 : 0)) : (point as GlobePointObject).objectKind === "natural" ? 0.062 : severityPointRadius(point as ConflictEvent, selectedEvent?.id === (point as ConflictEvent).id) * (unresolvedWindowIntersectsPlaybackFrame(point as ConflictEvent, playbackFrame) ? 0.84 : 1))
       .pointResolution(renderProfile.pointResolution)
       .pointsMerge(false)
@@ -1735,51 +1951,63 @@ export default function GodEyeGlobe({
       .pointLabel((point) => globeObjectTooltip(point as GlobePointObject))
       .onPointClick(handlePointObjectClick);
 
-  }, [interactiveEvents, layers.orbitalAssets, layers.environmental, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, launchSelection, naturalSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, selectedEvent, playbackFrame, detailLevel, renderProfile.pointResolution, transitionMs, pointColor, globeObjectTooltip, handlePointObjectClick, visualMode]);
+  }, [interactiveEvents, layers.orbitalAssets, layers.environmental, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, launchSelection, naturalSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, selectedEvent, playbackFrame, detailLevel, renderProfile.pointResolution, transitionMs, pointColor, globeObjectTooltip, handlePointObjectClick, visualMode, freshnessNowMs, orbitalRetention, internetOutageRetention, gdeltRetention, reliefwebRetention, environmentalRetention]);
 
   // Particle groups are memoized per source selection: globe.gl digests the particles layer by
   // group-object identity, so the transport groups below survive every orbital propagation tick
   // untouched while only the satellite group is rebuilt. One THREE.Points buffer per visual class.
   const militaryParticleGroups = useMemo(() => {
     if (!layers.aircraft) return [];
-    const entries: BatchedParticleEntry<GlobePointObject>[] = militarySelection.selected.map((item) => ({
-      item: tagGlobeObject(item, "aircraft"),
-      kind: "aircraft",
-      color: classifyAircraftRole(item.aircraftType).color,
-      size: particleSizeForPointRadius(0.052),
-    }));
+    const entries: BatchedParticleEntry<GlobePointObject>[] = militarySelection.selected.map((item) => {
+      const assessment = militaryTransport.byRecord.get(item)?.assessment ?? classifyTimestamp({ timestamp: item.lastContact ?? null, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["military-aviation"], timeLabel: "position contact" });
+      return {
+        item: tagGlobeObject(item, "aircraft"),
+        kind: "aircraft",
+        color: colorWithFreshness(classifyAircraftRole(item.aircraftType).color, assessment.state, 1, militaryRetention),
+        size: particleSizeForPointRadius(assessment.state === "stale" ? 0.047 : 0.052),
+      };
+    });
     return createBatchedParticleGroups(entries);
-  }, [layers.aircraft, militarySelection]);
+  }, [layers.aircraft, militarySelection, militaryTransport, freshnessNowMs, militaryRetention]);
   const civilParticleGroups = useMemo(() => {
     if (!layers.civilAviation) return [];
-    const entries: BatchedParticleEntry<GlobePointObject>[] = civilAircraftSelection.selected.map((item) => ({
-      item: tagGlobeObject(item, "civilAircraft"),
-      kind: "civilAircraft",
-      color: item.operatorClass.includes("cargo") ? "#f0a84f" : "#9fb7a8",
-      size: particleSizeForPointRadius(0.035),
-    }));
+    const entries: BatchedParticleEntry<GlobePointObject>[] = civilAircraftSelection.selected.map((item) => {
+      const assessment = civilTransport.byRecord.get(item)?.assessment ?? classifyTimestamp({ timestamp: item.lastContact, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["civil-aviation"], timeLabel: "position contact" });
+      return {
+        item: tagGlobeObject(item, "civilAircraft"),
+        kind: "civilAircraft",
+        color: colorWithFreshness(item.operatorClass.includes("cargo") ? "#f0a84f" : "#9fb7a8", assessment.state, 1, civilRetention),
+        size: particleSizeForPointRadius(assessment.state === "stale" ? 0.032 : 0.035),
+      };
+    });
     return createBatchedParticleGroups(entries);
-  }, [layers.civilAviation, civilAircraftSelection]);
+  }, [layers.civilAviation, civilAircraftSelection, civilTransport, freshnessNowMs, civilRetention]);
   const vesselParticleGroups = useMemo(() => {
     if (!layers.maritime) return [];
-    const entries: BatchedParticleEntry<GlobePointObject>[] = vesselSelection.selected.map((item) => ({
-      item: tagGlobeObject(item, "vessel"),
-      kind: "vessel",
-      color: item.vesselClass === "Tanker" ? "#d59b6a" : item.vesselClass === "Cargo" ? "#7da6a1" : "#8f9b7d",
-      size: particleSizeForPointRadius(0.038),
-    }));
+    const entries: BatchedParticleEntry<GlobePointObject>[] = vesselSelection.selected.map((item) => {
+      const assessment = vesselTransport.byRecord.get(item)?.assessment ?? classifyTimestamp({ timestamp: item.timestamp, nowMs: freshnessNowMs, policy: DOMAIN_FRESHNESS_POLICIES["ais-vessel"], timeLabel: "AIS position report" });
+      return {
+        item: tagGlobeObject(item, "vessel"),
+        kind: "vessel",
+        color: colorWithFreshness(item.vesselClass === "Tanker" ? "#d59b6a" : item.vesselClass === "Cargo" ? "#7da6a1" : "#8f9b7d", assessment.state, 1, vesselRetention),
+        size: particleSizeForPointRadius(assessment.state === "stale" ? 0.034 : 0.038),
+      };
+    });
     return createBatchedParticleGroups(entries);
-  }, [layers.maritime, vesselSelection]);
+  }, [layers.maritime, vesselSelection, vesselTransport, freshnessNowMs, vesselRetention]);
   const satelliteParticleGroups = useMemo(() => {
     if (!layers.orbitalAssets) return [];
-    const entries: BatchedParticleEntry<GlobePointObject>[] = satelliteSelection.selected.map((item) => ({
-      item: tagGlobeObject(item, "satellite"),
-      kind: "satellite",
-      color: "#d8c77f",
-      size: particleSizeForPointRadius(0.046),
-    }));
+    const entries: BatchedParticleEntry<GlobePointObject>[] = satelliteSelection.selected.map((item) => {
+      const tle = assessTleFreshness(item.epoch ?? item.line1, freshnessNowMs);
+      return {
+        item: tagGlobeObject(item, "satellite"),
+        kind: "satellite",
+        color: colorWithFreshness("#d8c77f", tle.assessment.state, 1, orbitalRetention),
+        size: particleSizeForPointRadius(tle.assessment.state === "stale" ? 0.041 : 0.046),
+      };
+    });
     return createBatchedParticleGroups(entries);
-  }, [layers.orbitalAssets, satelliteSelection]);
+  }, [layers.orbitalAssets, satelliteSelection, freshnessNowMs, orbitalRetention]);
   const particleGroups = useMemo(() => [
     ...militaryParticleGroups,
     ...civilParticleGroups,
@@ -1859,10 +2087,15 @@ export default function GodEyeGlobe({
     // operator toggles from adaptive culling so summaries never claim off-screen objects.
     const accounts = {
       incidents: accountWithLayerEnabled(accountFromSelection(incidentSelection), true),
-      militaryAircraft: accountWithLayerEnabled(accountFromSelection(militarySelection), layers.aircraft),
-      civilAircraft: accountWithLayerEnabled(accountFromSelection(civilAircraftSelection), layers.civilAviation),
-      vessels: accountWithLayerEnabled(accountFromSelection(vesselSelection), layers.maritime),
-      satellites: accountWithLayerEnabled(accountFromSelection(satelliteSelection), layers.orbitalAssets),
+      militaryAircraft: accountWithLayerEnabled(transportRenderAccount(militarySelection, militaryAircraft.length, militaryTransport.entries), layers.aircraft),
+      civilAircraft: accountWithLayerEnabled(transportRenderAccount(civilAircraftSelection, aircraft.length, civilTransport.entries), layers.civilAviation),
+      vessels: accountWithLayerEnabled(transportRenderAccount(vesselSelection, vessels.length, vesselTransport.entries), layers.maritime),
+      satellites: accountWithLayerEnabled({
+        ...accountFromSelection(satelliteSelection),
+        total: satellites.length,
+        omitted: Math.max(0, satellites.length - satelliteSelection.sourceRendered),
+        integrityDropped: satelliteIntegrityDropped,
+      }, layers.orbitalAssets),
       launches: accountWithLayerEnabled(accountFromSelection(launchSelection), layers.orbitalAssets),
       naturalEvents: accountWithLayerEnabled(accountFromSelection(naturalSelection), layers.environmental),
       gpsInterference: accountWithLayerEnabled(accountFromSelection(gpsSelection), layers.gpsInterference),
@@ -1890,7 +2123,7 @@ export default function GodEyeGlobe({
       accounts,
       ...totals,
     });
-  }, [onRenderStatus, incidentSelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
+  }, [onRenderStatus, incidentSelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
 
   // Deterministic quality application: high-DPI budget, bloom, texture filtering, and satellite tile ceilings.
   useEffect(() => {

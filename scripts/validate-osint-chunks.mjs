@@ -9,11 +9,12 @@
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { validateChunkedPublicationDirectory } from './lib/osint-chunked-publication.mjs';
 import { OSINT_CHUNK_LAYOUT } from './lib/osint-chunk-layout.mjs';
 
-const root = process.cwd();
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const dataDir = join(root, 'frontend/public/data');
 const checks = [];
 function check(name, ok, detail = '') {

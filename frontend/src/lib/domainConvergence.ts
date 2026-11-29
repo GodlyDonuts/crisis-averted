@@ -266,6 +266,11 @@ function buildGnssObservations(
     if (!isValidCell(cell.hex)) continue;
     const [lat, lng] = cellToLatLng(cell.hex);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    const cellDateMatch = typeof cell.observedAt === "string" ? cell.observedAt.match(/^(\d{4})-(\d{2})-(\d{2})/) : null;
+    const cellDayStart = cellDateMatch
+      ? Date.UTC(Number(cellDateMatch[1]), Number(cellDateMatch[2]) - 1, Number(cellDateMatch[3]))
+      : dayStart;
+    const cellDateBasis = cellDateMatch ? "publisher-date" : dateBasis;
     // Per-cell measured radius: maximum center-to-vertex distance of the actual hexagon,
     // so the area adjustment never overestimates overlap for distorted high-latitude cells.
     const boundary = cellToBoundary(cell.hex);
@@ -280,8 +285,8 @@ function buildGnssObservations(
       family: DOMAIN_FAMILY["gnss-interference"],
       lat,
       lng,
-      windowStart: dayStart,
-      windowEndExclusive: dayStart + DAY_MS,
+      windowStart: cellDayStart,
+      windowEndExclusive: cellDayStart + DAY_MS,
       temporalKind: "day",
       mobility: "fixed",
       spatialConfidence: 0.6,
@@ -292,8 +297,8 @@ function buildGnssObservations(
       detail: `${cell.badAircraft}/${cell.aircraftCount} aircraft reporting interference (${Math.round(cell.affectedShare * 100)}%), level ${cell.level}`,
       url: "https://gpsjam.org/",
       provenanceSource: "gpsjam.org daily H3 interference grid",
-      provenanceObservedAt: new Date(dayStart).toISOString().slice(0, 10),
-      provenanceNote: dateBasis === "publisher-date"
+      provenanceObservedAt: cell.observedAt ?? new Date(cellDayStart).toISOString().slice(0, 10),
+      provenanceNote: cellDateBasis === "publisher-date"
         ? "interference date is the publisher's daily grid date; the grid is derived from aircraft navigation-quality reports (aviation-derived measurement family)"
         : "publisher date unparsable; snapshot retrieval day used as fallback",
       gnssAffectedShare: cell.affectedShare,
@@ -309,31 +314,37 @@ function buildMilitaryAircraftObservations(
   snapshotMs: number | null,
 ): ConvergenceObservation[] {
   if (aircraft.length === 0 || snapshotMs === null) return [];
-  const window = instantWindow(snapshotMs);
   return sortObservations(aircraft
     .filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng))
-    .map((item) => ({
-      id: `milair:${item.id}`,
-      domain: "military-aviation" as const,
-      family: DOMAIN_FAMILY["military-aviation"],
-      lat: item.lat,
-      lng: item.lng,
-      windowStart: window.start,
-      windowEndExclusive: window.endExclusive,
-      temporalKind: "snapshot-instant" as const,
-      mobility: "fast" as const,
-      spatialConfidence: 0.95,
-      spatialNote: null,
-      areaRadiusKm: 0,
-      countryKey: "",
-      label: item.callsign || item.id,
-      detail: [item.aircraftType, item.registration].filter(Boolean).join(" · ") || null,
-      url: null,
-      provenanceSource: "adsb.lol /v2/mil",
-      provenanceObservedAt: input0Iso(snapshotMs),
-      provenanceNote: "per-aircraft contact time is not supplied by this feed; the snapshot retrieval instant is the documented observation time",
-      squawk: item.squawk ?? null,
-    })));
+    .map((item) => {
+      const contactMs = parseIsoMs(item.lastContact);
+      const observedMs = contactMs ?? snapshotMs;
+      const observedWindow = instantWindow(observedMs);
+      return {
+        id: `milair:${item.id}`,
+        domain: "military-aviation" as const,
+        family: DOMAIN_FAMILY["military-aviation"],
+        lat: item.lat,
+        lng: item.lng,
+        windowStart: observedWindow.start,
+        windowEndExclusive: observedWindow.endExclusive,
+        temporalKind: contactMs === null ? "snapshot-instant" as const : "instant" as const,
+        mobility: "fast" as const,
+        spatialConfidence: 0.95,
+        spatialNote: null,
+        areaRadiusKm: 0,
+        countryKey: "",
+        label: item.callsign || item.id,
+        detail: [item.aircraftType, item.registration].filter(Boolean).join(" · ") || null,
+        url: null,
+        provenanceSource: "adsb.lol /v2/mil",
+        provenanceObservedAt: input0Iso(observedMs),
+        provenanceNote: contactMs === null
+          ? "per-aircraft contact time is absent in this row; snapshot retrieval instant is the documented fallback observation time"
+          : "per-aircraft contact time derives from the publisher seen_pos age; it is a position observation time, not ingestion time",
+        squawk: item.squawk ?? null,
+      };
+    }));
 }
 
 function input0Iso(ms: number): string {

@@ -6,6 +6,7 @@ import type { CategoryGroup, ConflictEvent, SeverityKey, TimelineBucket, TimeWin
 import type { IncidentTemporalCoverage } from "@/lib/incidentTime";
 import type { IncidentPlaybackController } from "@/hooks/useIncidentPlayback";
 import type { AnalystExportArtifacts } from "@/lib/analystExport";
+import type { FreshnessLayerKey, LayerFreshnessStatus } from "@/lib/snapshotFreshness";
 import type { GodEyeLayerToggles } from "./GodEyeGlobe";
 import IncidentPlaybackPanel from "./IncidentPlaybackPanel";
 import { CATEGORY_GROUP_META, SEVERITY_META } from "@/lib/conflictData";
@@ -29,6 +30,7 @@ interface ControlDeckProps {
   /** Export is enabled only when every domain chunk is usable; otherwise counts/provenance would silently describe partial coverage. */
   snapshotReadyForExport?: boolean;
   snapshotStatusLabel?: string | null;
+  layerFreshness?: Partial<Record<FreshnessLayerKey, LayerFreshnessStatus>>;
   watchOpen?: boolean;
   watchAlertCount?: number;
   surgeSignalCount?: number;
@@ -101,6 +103,7 @@ export default function ControlDeck({
   convergenceEvidencePending = false,
   snapshotReadyForExport = true,
   snapshotStatusLabel = null,
+  layerFreshness,
   watchOpen = false,
   watchAlertCount = 0,
   surgeSignalCount = 0,
@@ -426,15 +429,22 @@ export default function ControlDeck({
                 {LAYER_CONTROLS.map((layer) => {
                   const Icon = layer.icon;
                   const active = layers[layer.key];
+                  const freshness = layerFreshness?.[layer.key as FreshnessLayerKey];
                   return (
                     <button
                       key={layer.key}
                       type="button"
+                      title={freshness ? freshness.title : `${active ? "Hide" : "Show"} ${layer.label}`}
                       onClick={() => onToggleLayer(layer.key)}
                       className={`flex h-9 items-center gap-2 rounded-sm border px-2.5 text-left font-mono text-[10px] uppercase tracking-[0.1em] transition ${active ? "border-amber-200/24 bg-amber-300/[0.08] text-amber-100/86" : "border-white/8 bg-white/[0.018] text-white/34 hover:text-white/62"}`}
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />
-                      {layer.label}
+                      <span className="shrink-0">{layer.label}</span>
+                      {freshness ? (
+                        <span className={`ml-auto max-w-[92px] truncate rounded-sm px-1 py-0.5 text-[8px] ${["stale", "expired", "preserved", "fallback", "degraded", "missing"].includes(freshness.tone) ? "bg-amber-300/[0.12] text-amber-100/76" : freshness.tone === "aging" ? "bg-white/[0.08] text-white/58" : "bg-white/[0.045] text-white/38"}`}>
+                          {freshness.text}
+                        </span>
+                      ) : null}
                     </button>
                   );
                 })}

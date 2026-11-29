@@ -762,6 +762,14 @@ export interface RenderedCountAccount {
   outsideViewport?: number;
   cap?: number;
   forcedIncluded?: number;
+  /** Domain-specific hard-expired positions deliberately withheld from current-position rendering. */
+  expiredWithheld?: number;
+  /** Rendered rows whose source timestamps are stale but intentionally retained as last-known/contextual positions. */
+  staleRetained?: number;
+  /** Rendered rows whose timestamps are missing, malformed, future, or otherwise unevaluable. */
+  unknownTime?: number;
+  /** Rows dropped because source geometry/ephemeris parsing or propagation failed; never silently omitted. */
+  integrityDropped?: number;
   /**
    * Operator layer-toggle state at publish time. Accounts always describe the adaptive pipeline
    * (what would render with the layer enabled); summaries and UI use this flag to avoid claiming
@@ -885,6 +893,10 @@ function semanticStatusKey(status: GodEyeRenderStatus): string {
         account.outsideViewport ?? -1,
         account.cap ?? -1,
         account.forcedIncluded ?? -1,
+        account.expiredWithheld ?? -1,
+        account.staleRetained ?? -1,
+        account.unknownTime ?? -1,
+        account.integrityDropped ?? -1,
         account.layerEnabled === false ? 0 : 1,
       ];
     }),

@@ -1,7 +1,8 @@
 import { HandHeart, Plane, Radar, Ship, Signal, Leaf, Newspaper, Circle } from "lucide-react";
 import { SEVERITY_META } from "@/lib/conflictData";
+import type { LayerFreshnessStatusMap } from "@/lib/snapshotFreshness";
 
-export function MapLegend() {
+export function MapLegend({ freshnessSummary = null, layerFreshness = null }: { freshnessSummary?: string | null; layerFreshness?: LayerFreshnessStatusMap | null }) {
   return (
     <aside className="godseye-panel pointer-events-auto absolute bottom-[104px] left-4 z-30 hidden w-52 px-3 py-2.5 xl:block" aria-label="Map legend">
       <p className="font-mono text-[9px] uppercase tracking-[0.22em] text-amber-100/42">Legend</p>
@@ -40,6 +41,11 @@ export function MapLegend() {
           <HandHeart className="h-3 w-3" />
           <span>ReliefWeb metadata</span>
         </div>
+      </div>
+      <div className="mt-2 border-t border-white/8 pt-2 font-mono text-[8px] uppercase leading-relaxed tracking-[0.09em] text-white/34">
+        <p>Fresh full alpha · aging dimmed · stale last-known muted · expired transport withheld + counted</p>
+        {freshnessSummary ? <p className="mt-1 text-amber-100/48">{freshnessSummary}</p> : null}
+        {layerFreshness?.internetOutages.availability === "preserved" ? <p className="mt-1 text-cyan-100/46">outage rows are preserved detections, not verified current outages</p> : null}
       </div>
     </aside>
   );

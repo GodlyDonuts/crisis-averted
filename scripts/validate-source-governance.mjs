@@ -201,6 +201,16 @@ function runSelfTests(registry, snapshot) {
       const unknownValidation = validateSnapshotGovernance(snapshot, registry);
       checkSelfTest('unknown licenses are truthful review findings rather than automatic schema failures', unknownValidation.warnings.some((message) => message.includes('license explicitly unknown')) && !unknownValidation.errors.some((message) => message.includes('license explicitly unknown')));
       checkSelfTest('real snapshot coverage is structurally complete', Object.keys(snapshot.provenanceLedger.collections).length === 14 && Object.values(snapshot.provenanceLedger.collections).every((collection) => Array.isArray(collection.sourceIds) && collection.sourceIds.length > 0 && Array.isArray(collection.sources) && collection.sources.length === collection.sourceIds.length));
+      const rowTimeCoverage = ['militaryAircraft', 'aircraft', 'vessels', 'satellites', 'gpsInterference'].every((collection) => {
+        const rows = Array.isArray(snapshot[collection]) ? snapshot[collection].length : 0;
+        const vintage = snapshot.provenanceLedger.collections[collection]?.dataVintage;
+        return rows === 0 || (vintage?.timestampedRecordCount === rows && typeof vintage?.newestRecordTimestamp === 'string');
+      });
+      checkSelfTest('transport, GPS-grid, and TLE row timestamps are disclosed in governance data vintage', rowTimeCoverage, JSON.stringify({
+        military: snapshot.provenanceLedger.collections.militaryAircraft?.dataVintage,
+        satellites: snapshot.provenanceLedger.collections.satellites?.dataVintage,
+        gps: snapshot.provenanceLedger.collections.gpsInterference?.dataVintage,
+      }));
     }
 
     // 5. An explicit prohibited redistribution marker is a hard failure when rows are emitted.

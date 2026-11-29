@@ -7,6 +7,8 @@ import { assetPath } from "@/lib/assets";
 import { useGlobeRenderStatus } from "@/hooks/useGlobeRenderStatus";
 import type { GlobeRenderStatusStore } from "@/lib/globeRendering";
 import type { OsintChunkDomain, OsintSnapshotRuntime } from "@/lib/osintSnapshotChunks";
+import { formatAgeCompact } from "@/lib/freshness";
+import type { LayerFreshnessStatusMap } from "@/lib/snapshotFreshness";
 
 interface SourceStatusPanelProps {
   snapshot: OsintSnapshot;
@@ -15,6 +17,7 @@ interface SourceStatusPanelProps {
   conflictError: string | null;
   lastUpdated: number | null;
   correlation?: IncidentCorrelationStats | null;
+  layerFreshness?: LayerFreshnessStatusMap | null;
   renderStatusStore: GlobeRenderStatusStore;
   reducedEffects: boolean;
   onReducedEffectsChange: (enabled: boolean) => void;
@@ -83,11 +86,7 @@ function apiAge(value: string | null): string {
 }
 
 function formatLedgerAge(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds)) return "unknown age";
-  if (seconds < 90) return `${seconds}s`;
-  if (seconds < 5400) return `${Math.round(seconds / 60)}m`;
-  if (seconds < 129600) return `${Math.round(seconds / 3600)}h`;
-  return `${Math.round(seconds / 86400)}d`;
+  return formatAgeCompact(seconds);
 }
 
 function Row({ label, value, warn = false }: { label: string; value: string; warn?: boolean }) {
@@ -99,8 +98,16 @@ function Row({ label, value, warn = false }: { label: string; value: string; war
   );
 }
 
-export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, conflictError, lastUpdated, correlation, renderStatusStore, reducedEffects, onReducedEffectsChange, onClose }: SourceStatusPanelProps) {
+export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, conflictError, lastUpdated, correlation, layerFreshness = null, renderStatusStore, reducedEffects, onReducedEffectsChange, onClose }: SourceStatusPanelProps) {
   const renderStatus = useGlobeRenderStatus(renderStatusStore);
+  const layerText = (key: keyof LayerFreshnessStatusMap, fallback: string): { value: string; warn: boolean } => {
+    const status = layerFreshness?.[key];
+    if (!status) return { value: fallback, warn: false };
+    return {
+      value: `${fallback} · ${status.text}`,
+      warn: ["aging", "stale", "expired", "preserved", "fallback", "degraded", "missing"].includes(status.tone),
+    };
+  };
   const chunkValue = (domain: OsintChunkDomain, loadedValue: string): { value: string; warn: boolean } => {
     const state = snapshotRuntime?.chunks[domain];
     if (!state) return { value: loadedValue, warn: false };
@@ -167,10 +174,10 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
       <div className="px-2 py-2">
         <Row label="Conflict feeds" value={conflictSource === "live" ? `Live · ${lastUpdated ? formatRelativeTime(lastUpdated) : "syncing"}` : "Cached fallback"} warn={conflictSource !== "live"} />
         <Row label="Snapshot age" value={snapshotAge} />
-        <Row label="Military aircraft" value={chunkValue("transport-aviation", String(snapshot.militaryAircraft.length)).value} warn={chunkValue("transport-aviation", "").warn} />
-        <Row label="Civil aviation tracks" value={chunkValue("transport-aviation", `${snapshot.aircraft.length} · newest ${newestAge(snapshot.aircraft.map((item) => item.lastContact))}`).value} warn={chunkValue("transport-aviation", "").warn} />
-        <Row label="AIS vessels" value={chunkValue("maritime", `${snapshot.vessels.length} · newest ${newestAge(snapshot.vessels.map((item) => item.timestamp))}`).value} warn={chunkValue("maritime", "").warn} />
-        <Row label="Tracked satellites" value={chunkValue("orbital", String(snapshot.satellites.length)).value} warn={chunkValue("orbital", "").warn} />
+        <Row label="Military aircraft" value={layerText("aircraft", chunkValue("transport-aviation", String(snapshot.militaryAircraft.length)).value).value} warn={layerText("aircraft", "").warn || chunkValue("transport-aviation", "").warn} />
+        <Row label="Civil aviation tracks" value={layerText("civilAviation", chunkValue("transport-aviation", `${snapshot.aircraft.length} · newest ${newestAge(snapshot.aircraft.map((item) => item.lastContact))}`).value).value} warn={layerText("civilAviation", "").warn || chunkValue("transport-aviation", "").warn} />
+        <Row label="AIS vessels" value={layerText("maritime", chunkValue("maritime", `${snapshot.vessels.length} · newest ${newestAge(snapshot.vessels.map((item) => item.timestamp))}`).value).value} warn={layerText("maritime", "").warn || chunkValue("maritime", "").warn} />
+        <Row label="Tracked satellites" value={layerText("orbitalAssets", chunkValue("orbital", String(snapshot.satellites.length)).value).value} warn={layerText("orbitalAssets", "").warn || chunkValue("orbital", "").warn} />
         <Row label="News articles" value={chunkValue("media-context", String(snapshot.news.length)).value} warn={chunkValue("media-context", "").warn} />
         <Row label="Launch pads" value={chunkValue("orbital", String(snapshot.launches.length)).value} warn={chunkValue("orbital", "").warn} />
         <Row label="Natural events" value={chunkValue("environmental", String(snapshot.naturalEvents.length)).value} warn={chunkValue("environmental", "").warn} />
@@ -223,6 +230,24 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
           </div>
           <p className="mt-2 font-mono text-[8.5px] uppercase leading-relaxed tracking-[0.1em] text-white/26">
             Pending/unavailable chunks are never represented as zero coverage. Degraded rows are prior retained data and are marked stale. Integrity: {snapshotRuntime.integrity}.
+          </p>
+        </div>
+      ) : null}
+
+      {layerFreshness ? (
+        <div className="border-t border-white/8 px-4 py-3">
+          <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/34">
+            <Activity className="h-3.5 w-3.5" /> Layer freshness semantics
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-1.5">
+            {Object.values(layerFreshness).map((status) => (
+              <div key={status.key} className={`rounded-sm border px-1.5 py-1 font-mono text-[8.5px] uppercase tracking-[0.07em] ${["stale", "expired", "preserved", "fallback", "degraded", "missing"].includes(status.tone) ? "border-amber-200/18 bg-amber-300/[0.045] text-amber-100/66" : status.tone === "aging" ? "border-white/10 bg-white/[0.035] text-white/50" : "border-emerald-200/14 bg-emerald-300/[0.028] text-emerald-100/54"}`} title={status.title}>
+                {status.label} · {status.text}
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 font-mono text-[8.5px] uppercase leading-relaxed tracking-[0.1em] text-white/26">
+            Event time, row/contact time, retrieval time, and render/propagation time are distinct. Unknown timestamps remain unknown; expired transport positions are withheld only under explicit domain lifetimes and counted below.
           </p>
         </div>
       ) : null}
@@ -421,12 +446,16 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
                         {account.layerEnabled !== false && account.omitted ? ` · ${account.omitted} omitted` : ""}
                       </span>
                     </div>
-                    {account.layerEnabled !== false && account.omitted > 0 ? (
+                    {account.layerEnabled !== false && (account.omitted > 0 || (account.staleRetained ?? 0) > 0 || (account.unknownTime ?? 0) > 0 || (account.integrityDropped ?? 0) > 0) ? (
                       <div className="pl-2 text-white/28">
                         {[
                           typeof account.cap === "number" ? `cap ${account.cap}` : null,
                           typeof account.outsideViewport === "number" && account.outsideViewport > 0 ? `${account.outsideViewport} outside viewport` : null,
                           typeof account.forcedIncluded === "number" && account.forcedIncluded > 0 ? `${account.forcedIncluded} preserved selection${account.forcedIncluded === 1 ? "" : "s"}` : null,
+                          typeof account.expiredWithheld === "number" && account.expiredWithheld > 0 ? `${account.expiredWithheld} expired withheld` : null,
+                          typeof account.staleRetained === "number" && account.staleRetained > 0 ? `${account.staleRetained} stale last-known` : null,
+                          typeof account.unknownTime === "number" && account.unknownTime > 0 ? `${account.unknownTime} unknown time` : null,
+                          typeof account.integrityDropped === "number" && account.integrityDropped > 0 ? `${account.integrityDropped} parse/propagation failures` : null,
                         ].filter(Boolean).join(" · ") || "adaptive pipeline"}
                       </div>
                     ) : null}
