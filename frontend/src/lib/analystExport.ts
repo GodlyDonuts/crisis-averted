@@ -1,4 +1,5 @@
 import type {
+  AcledEventMetadata,
   ConflictEvent,
   ConflictFilters,
   DomainConvergenceAnalysis,
@@ -21,6 +22,14 @@ import {
   OPERATOR_URL_STATE_VERSION,
   type OperatorUrlState,
 } from "@/lib/operatorUrlState";
+import {
+  INCIDENT_HEATMAP_WEIGHT_BINDING,
+  INCIDENT_RADIUS_BINDING,
+  NON_INCIDENT_SPATIAL_SEMANTICS,
+  SPATIAL_PRECISION_LEGEND_ENTRIES,
+  classifyIncidentSpatialPrecision,
+  incidentSpatialExportProjection,
+} from "@/lib/spatialPrecision";
 
 /**
  * Comprehensive analyst export bundles and evidence handoff (catalog batch 11).
@@ -54,6 +63,9 @@ export const ANALYST_EXPORT_SCHEMA_VERSION = "godseye-analyst-export/v1";
 
 export const ANALYST_EXPORT_UNVERIFIED_CAVEAT =
   "UNVERIFIED OSINT: every incident, cluster, signal, and alert in this export derives from public open-source reporting and automated ingestion. Content is unverified, may be incomplete, duplicated, contradicted, or wrong, and absence of evidence in this export is not evidence of absence.";
+
+export const ANALYST_EXPORT_SPATIAL_PRECISION_CAVEAT =
+  "SPATIAL PRECISION: decimal coordinates are preserved exactly but are not automatically exact incident origins. Each incident carries precision class, source precision field/value, coordinate meaning, measured uncertainty radius only when the source supplies one, and symbolic display-radius caveats. Administrative centroids, gazetteer references, country-level locations, media-mention coordinates, connectivity reference points, humanitarian metadata centroids, and GNSS aggregate cells must never be interpreted as incident sites or spatial footprints.";
 
 export const ANALYST_EXPORT_NO_AUTHORITY_CAVEAT =
   "NO OPERATIONAL AUTHORITY: this export is an analytical review aid only. It is not intelligence tasking, not a warning order, not a prediction, and not authority to act. Nothing in it may be used as the sole basis for any operational, targeting, or safety-critical decision.";
@@ -230,7 +242,9 @@ export interface ExportableIncident {
   sourceUrl: string | null;
   sources: { name: string; url: string }[];
   occurrence: ExportableOccurrenceWindow | null;
+  spatial: ReturnType<typeof incidentSpatialExportProjection>;
   ucdp: Record<string, string | number | boolean | null> | null;
+  acled: Record<string, string | number | boolean | null> | null;
   incident: IncidentMembership | null;
   evidence: {
     clusterId: string;
@@ -268,6 +282,18 @@ function projectUcdp(ucdp: UcdpGedEventMetadata | undefined): Record<string, str
   const out: Record<string, string | number | boolean | null> = {};
   for (const key of Object.keys(ucdp).sort()) {
     const value = (ucdp as unknown as Record<string, unknown>)[key];
+    if (value === undefined) continue;
+    if (value !== null && typeof value === "object") continue;
+    out[key] = scalarOrNull(value);
+  }
+  return out;
+}
+
+function projectAcled(acled: AcledEventMetadata | undefined): Record<string, string | number | boolean | null> | null {
+  if (!acled || !isPlainObject(acled)) return null;
+  const out: Record<string, string | number | boolean | null> = {};
+  for (const key of Object.keys(acled).sort()) {
+    const value = (acled as unknown as Record<string, unknown>)[key];
     if (value === undefined) continue;
     if (value !== null && typeof value === "object") continue;
     out[key] = scalarOrNull(value);
@@ -344,7 +370,9 @@ export function projectIncidentForExport(event: ConflictEvent, embedEvidence: bo
     sourceUrl: typeof event.sourceUrl === "string" ? event.sourceUrl : null,
     sources,
     occurrence: projectOccurrence(event.occurrence),
+    spatial: incidentSpatialExportProjection(classifyIncidentSpatialPrecision(event)),
     ucdp: projectUcdp(event.ucdp),
+    acled: projectAcled(event.acled),
     incident: projectMembership(event.incident),
     evidence: null,
   };
@@ -428,8 +456,17 @@ export interface AnalystExportBundle {
     noOperationalAuthority: string;
     statisticalNotPredictive: string | null;
     convergenceNotCausal: string | null;
+    spatialPrecision: string;
     watchReviewAidOnly: string | null;
     attributionLicensing: string;
+  };
+  spatialPrecision: {
+    algorithmVersion: string;
+    coordinatePreservationNote: string;
+    incidentClasses: typeof SPATIAL_PRECISION_LEGEND_ENTRIES;
+    incidentRadiusBinding: typeof INCIDENT_RADIUS_BINDING;
+    heatmapWeightBinding: string;
+    nonIncidentReferenceSemantics: typeof NON_INCIDENT_SPATIAL_SEMANTICS;
   };
   permalink: {
     url: string | null;
@@ -905,13 +942,13 @@ export function buildAnalystExportBundle(input: AnalystExportInput): AnalystExpo
   ];
 
   const exportContents = [
-    "filtered canonical incidents with occurrence windows (epoch ms + UTC ISO), severity/category/casualty fields, verification state, and full citation URL lists",
+    "filtered canonical incidents with occurrence windows (epoch ms + UTC ISO), severity/category/casualty fields, verification state, spatial precision class/source-field/meaning/uncertainty-radius disclosure, ACLED and UCDP precision metadata when supplied, and full citation URL lists",
     "full evidence-cluster memberships for correlated incidents: per-member source family, pairwise correlation score, ordered rationale lines, embedded member report rows, and contradiction records with member ids",
     "active filter scope (time window, category groups, severities, theater, disclosed search text), operator scope (visual mode, layers, panels, refresh state, camera when fixed), and playback lens state",
     "source and provenance metadata: feed origin and fetch time, correlation pass statistics, snapshot retrieval timestamps, per-domain record counts, ingestion meta for UCDP/GDELT/IODA/ReliefWeb/cyber sources, and degraded-source errors",
     "convergence cards anchored on exported incidents with classification reasoning, per-domain findings, factor scores, evidence gaps, and provenance URLs",
     "surge/watch output: indicator-bearing escalation signals and triggered watch alerts with evidence references, explanations, uncertainty notes, windows, and disclaimers",
-    "shareable permalink restoring the exact operator workspace, schema/version metadata for every algorithm, attribution/licensing caveats, and itemized exclusions",
+    "spatial precision registry and visual-channel bindings (incident classes, non-incident reference meanings, radius/heatmap formulas), shareable permalink restoring the exact operator workspace, schema/version metadata for every algorithm, attribution/licensing caveats, and itemized exclusions",
   ];
 
   truncation.truncated = truncation.incidentsDropped > 0
@@ -934,11 +971,20 @@ export function buildAnalystExportBundle(input: AnalystExportInput): AnalystExpo
       unverifiedOsint: ANALYST_EXPORT_UNVERIFIED_CAVEAT,
       noOperationalAuthority: ANALYST_EXPORT_NO_AUTHORITY_CAVEAT,
       statisticalNotPredictive: input.surge?.disclaimer ?? null,
+      spatialPrecision: ANALYST_EXPORT_SPATIAL_PRECISION_CAVEAT,
       convergenceNotCausal: typeof input.convergenceDisclaimer === "string" && input.convergenceDisclaimer
         ? input.convergenceDisclaimer
         : input.convergence?.cards.find((card) => typeof card?.disclaimer === "string" && card.disclaimer)?.disclaimer ?? null,
       watchReviewAidOnly: input.watchEvaluation?.disclaimer ?? null,
       attributionLicensing: ANALYST_EXPORT_ATTRIBUTION_CAVEAT,
+    },
+    spatialPrecision: {
+      algorithmVersion: "spatial-precision-v1",
+      coordinatePreservationNote: "Exact coordinates are preserved in incident rows; uncertainty rings/symbolic display radii in the visual system are cartographic cues only unless uncertaintyRadiusKm is explicitly source-supplied. Non-incident layers are reference/measurement geography, never incident sites.",
+      incidentClasses: SPATIAL_PRECISION_LEGEND_ENTRIES,
+      incidentRadiusBinding: INCIDENT_RADIUS_BINDING,
+      heatmapWeightBinding: INCIDENT_HEATMAP_WEIGHT_BINDING,
+      nonIncidentReferenceSemantics: NON_INCIDENT_SPATIAL_SEMANTICS,
     },
     permalink: {
       url: input.permalink,
@@ -1155,7 +1201,8 @@ export function buildAnalystExportMarkdown(bundle: AnalystExportBundle): string 
     lines.push("");
     lines.push(`- id: \`${incident.id}\` · ${incident.severity}/${incident.category} (${incident.categoryGroup}) · verified flag: ${incident.verified ? "yes" : "no"}`);
     lines.push(`- occurred: ${incident.occurredAtUtc ?? "time unavailable"}${incident.occurrence ? ` · source-supported window ${incident.occurrence.startUtc ?? "?"} through ${incident.occurrence.endExclusiveUtc ?? "?"} (end exclusive, ${incident.occurrence.precision}/${incident.occurrence.basis}: ${incident.occurrence.label})` : " · no resolvable occurrence window"}`);
-    lines.push(`- location: lat ${incident.lat}, lng ${incident.lng} (precision ${incident.precision ?? "unavailable"}) · ${incident.country} · ${incident.region} · theater ${incident.theater} · conflict: ${incident.conflict}`);
+    lines.push(`- location: lat ${incident.lat}, lng ${incident.lng} (legacy precision ${incident.precision ?? "unavailable"}) · ${incident.country} · ${incident.region} · theater ${incident.theater} · conflict: ${incident.conflict}`);
+    lines.push(`- spatial precision: ${incident.spatial.label} — ${incident.spatial.coordinateMeaning} Source field ${incident.spatial.sourceField ?? "none"}: ${incident.spatial.sourceValueMeaning}${incident.spatial.uncertaintyRadiusKm !== null ? ` · source-stated uncertainty radius ${incident.spatial.uncertaintyRadiusKm} km` : " · no source-supplied numeric uncertainty radius"}.`);
     lines.push(`- reported impact: ${incident.killed} killed / ${incident.countedCasualties} counted casualties / ${incident.displaced} displaced — unverified source claims, not confirmed figures`);
     if (incident.detail) lines.push(`- detail: ${incident.detail}`);
     if (incident.sources.length > 0) {
@@ -1167,6 +1214,10 @@ export function buildAnalystExportMarkdown(bundle: AnalystExportBundle): string 
     if (incident.ucdp) {
       const ucdp = incident.ucdp;
       lines.push(`- UCDP GED: dataset ${ucdp.dataset_version ?? "?"} (${ucdp.dataset_release ?? "?"}) · code status ${ucdp.code_status ?? "?"} · side A ${ucdp.side_a ?? "?"} vs side B ${ucdp.side_b ?? "?"} · fatalities low/best/high ${ucdp.low ?? "?"}/${ucdp.best ?? "?"}/${ucdp.high ?? "?"} · sources ${ucdp.number_of_sources ?? "?"} · ${ucdp.source_article ?? "no source article supplied"}`);
+    }
+    if (incident.acled) {
+      const acled = incident.acled;
+      lines.push(`- ACLED: record ${acled.event_id_cnty ?? "?"} · geo_precision ${acled.geo_precision ?? "not supplied"} · time_precision ${acled.time_precision ?? "not supplied"} · location ${acled.location ?? "?"} · admin1 ${acled.admin1 ?? "?"} · admin2 ${acled.admin2 ?? "?"} — ACLED coordinates are named-location centroids/representations, never upgraded to exact origins`);
     }
     if (incident.incident) {
       lines.push(`- correlation: ${incident.incident.confidence} · ${incident.incident.independentFamilyCount} independent famil${incident.incident.independentFamilyCount === 1 ? "y" : "ies"} · ${incident.incident.memberCount} report${incident.incident.memberCount === 1 ? "" : "s"} in cluster \`${incident.incident.clusterId}\``);
@@ -1315,7 +1366,7 @@ export function csvRow(values: unknown[]): string {
   return values.map(csvCell).join(",");
 }
 
-export const INCIDENT_CSV_HEADER = ["id", "occurred_utc", "occurrence_start_utc", "occurrence_end_exclusive_utc", "occurrence_precision", "occurrence_basis", "lat", "lng", "severity", "category", "country", "conflict", "killed", "counted_casualties", "displaced", "precision", "verified", "title", "sources", "ucdp_release", "ucdp_code_status", "ucdp_side_a", "ucdp_side_b", "ucdp_low", "ucdp_best", "ucdp_high", "ucdp_date_start", "ucdp_date_end", "ucdp_where_prec", "ucdp_date_prec", "ucdp_source_count", "ucdp_source_article", "source_family", "canonical_incident_id", "correlation_confidence", "evidence_report_count", "independent_family_count", "contradiction_kinds", "evidence_member_ids"];
+export const INCIDENT_CSV_HEADER = ["id", "occurred_utc", "occurrence_start_utc", "occurrence_end_exclusive_utc", "occurrence_precision", "occurrence_basis", "lat", "lng", "severity", "category", "country", "conflict", "killed", "counted_casualties", "displaced", "precision", "verified", "title", "sources", "ucdp_release", "ucdp_code_status", "ucdp_side_a", "ucdp_side_b", "ucdp_low", "ucdp_best", "ucdp_high", "ucdp_date_start", "ucdp_date_end", "ucdp_where_prec", "ucdp_date_prec", "ucdp_source_count", "ucdp_source_article", "source_family", "canonical_incident_id", "correlation_confidence", "evidence_report_count", "independent_family_count", "contradiction_kinds", "evidence_member_ids", "spatial_precision_class", "spatial_label", "spatial_coordinate_meaning", "spatial_source_authority", "spatial_source_field", "spatial_source_value", "spatial_source_value_meaning", "spatial_uncertainty_radius_km", "spatial_display_radius_km", "spatial_geometry_treatment", "spatial_caveat", "acled_event_id_cnty", "acled_geo_precision", "acled_time_precision", "acled_location", "acled_admin1", "acled_admin2"];
 
 export function incidentCsvRow(incident: ExportableIncident): string {
   return csvRow([
@@ -1358,6 +1409,23 @@ export function incidentCsvRow(incident: ExportableIncident): string {
     incident.incident?.independentFamilyCount ?? "",
     (incident.evidence?.contradictions ?? []).map((contradiction) => contradiction.kind).join("+"),
     (incident.evidence?.members ?? []).map((member) => member.event.id).join(" | "),
+    incident.spatial.precisionClass,
+    incident.spatial.label,
+    incident.spatial.coordinateMeaning,
+    incident.spatial.sourceAuthority,
+    incident.spatial.sourceField ?? "",
+    incident.spatial.sourceValue ?? "",
+    incident.spatial.sourceValueMeaning,
+    incident.spatial.uncertaintyRadiusKm ?? "",
+    incident.spatial.displayRadiusKm ?? "",
+    incident.spatial.geometryTreatment,
+    incident.spatial.caveat,
+    incident.acled?.event_id_cnty ?? "",
+    incident.acled?.geo_precision ?? "",
+    incident.acled?.time_precision ?? "",
+    incident.acled?.location ?? "",
+    incident.acled?.admin1 ?? "",
+    incident.acled?.admin2 ?? "",
   ]);
 }
 
@@ -1368,6 +1436,7 @@ export function buildIncidentCsv(incidents: ExportableIncident[], generatedAtUtc
     `# ${ANALYST_EXPORT_UNVERIFIED_CAVEAT}`,
     `# ${ANALYST_EXPORT_NO_AUTHORITY_CAVEAT}`,
     `# ${ANALYST_EXPORT_ATTRIBUTION_CAVEAT}`,
+    `# ${ANALYST_EXPORT_SPATIAL_PRECISION_CAVEAT}`,
     `# schema ${ANALYST_EXPORT_SCHEMA_VERSION} · generated ${generatedAtUtc} · flat filtered incident rows in deterministic order (occurred desc, id asc); the JSON bundle is the full-fidelity artifact`,
   ].map((line) => csvCell(line));
   return [

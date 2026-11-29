@@ -30,11 +30,13 @@ export const DEFAULT_CONFLICT_FILTERS: ConflictFilters = {
 
 export const SEVERITY_ORDER: SeverityKey[] = ["critical", "high", "medium", "low"];
 
+// Okabe-Ito-derived severity colors: distinguishable under the common color-vision deficiencies
+// and reserved for incident severity only. Do not reuse them as generic "danger/success" UI colors.
 export const SEVERITY_META: Record<SeverityKey, { label: string; color: string; softColor: string; rank: number }> = {
-  critical: { label: "Critical", color: "#ff2d55", softColor: "rgba(255,45,85,0.16)", rank: 4 },
-  high: { label: "High", color: "#ff8a00", softColor: "rgba(255,138,0,0.15)", rank: 3 },
-  medium: { label: "Medium", color: "#ffd166", softColor: "rgba(255,209,102,0.14)", rank: 2 },
-  low: { label: "Low", color: "#36d399", softColor: "rgba(54,211,153,0.13)", rank: 1 },
+  critical: { label: "Critical", color: "#D55E00", softColor: "rgba(213,94,0,0.16)", rank: 4 },
+  high: { label: "High", color: "#E69F00", softColor: "rgba(230,159,0,0.15)", rank: 3 },
+  medium: { label: "Medium", color: "#F0E442", softColor: "rgba(240,228,66,0.14)", rank: 2 },
+  low: { label: "Low", color: "#56B4E9", softColor: "rgba(86,180,233,0.13)", rank: 1 },
 };
 
 export const CATEGORY_GROUP_META: Record<CategoryGroup, { label: string; color: string; description: string }> = {
@@ -91,6 +93,7 @@ export function normalizeMapOfWarsEvent(raw: MapOfWarsRawEvent): ConflictEvent |
   if (raw.kind !== "battle") return null;
   const title = raw.title || "Unnamed contact";
   const ucdp = raw.ucdp;
+  const acled = raw.acled;
   const country = ucdp?.country || (title.includes(",") ? title.split(",").pop()?.trim() || "Unknown" : "Unknown");
   const parsedFatalities = parseMapOfWarsFatalities(raw.detail);
   const casualties = nonNegativeNumber(ucdp?.best) ?? parsedFatalities;
@@ -113,13 +116,14 @@ export function normalizeMapOfWarsEvent(raw: MapOfWarsRawEvent): ConflictEvent |
       ? createDayOccurrenceWindow(occurredAt, "inferred-day")
       : createSecondOccurrenceWindow(occurredAt));
   return {
-    id: canonicalUcdpId ? `ucdp:${canonicalUcdpId}` : `mow-${raw.id}`, lat: raw.lat, lng: raw.lon, precision: ucdp?.where_prec ?? null, severity, category,
+    id: canonicalUcdpId ? `ucdp:${canonicalUcdpId}` : `mow-${raw.id}`, lat: raw.lat, lng: raw.lon, precision: ucdp?.where_prec ?? acled?.geo_precision ?? null, severity, category,
     categoryGroup: CATEGORY_GROUP_MAP[category] ?? "security", date: ucdp?.date_end || new Date(occurredAt).toISOString().slice(0, 10), occurredAt,
     updatedAt: occurredAt, killed: casualties, countedCasualties: casualties, displaced: 0, country, conflict, theater,
     region: ucdp?.region || "Global", title: raw.note || title, detail: raw.detail || null, verified: ucdp ? ucdp.code_status?.toLowerCase() === "clear" : raw.source === "UCDP", sourceName: raw.source || null, sourceUrl: raw.url || null,
     sources: raw.url ? [{ name: raw.source || "Map of Wars", url: raw.url }] : [], intensity, sourceFamily,
     ...(occurrence ? { occurrence } : {}),
     ...(ucdp ? { ucdp } : {}),
+    ...(acled ? { acled } : {}),
   };
 }
 
@@ -176,7 +180,6 @@ export function normalizeWarHeatmapEvent(raw: WarHeatmapRawEvent): ConflictEvent
   const recencyBoost = clamp01(1 - recencyHours / (24 * 30));
   const casualtyBoost = clamp01(Math.log10(1 + Math.min(killed, 1000)) / 3);
   const displacementBoost = clamp01(Math.log10(1 + Math.min(displaced, 100000)) / 5);
-  const precisionBoost = raw.p ? clamp01((7 - raw.p) / 7) * 0.08 : 0;
   const verificationBoost = raw.v ? 0.08 : 0;
   const severityWeight = SEVERITY_META[severity].rank / 4;
   const intensity = clamp01(
@@ -184,7 +187,6 @@ export function normalizeWarHeatmapEvent(raw: WarHeatmapRawEvent): ConflictEvent
     casualtyBoost * 0.2 +
     displacementBoost * 0.1 +
     recencyBoost * 0.16 +
-    precisionBoost +
     verificationBoost
   );
 
@@ -315,15 +317,17 @@ export function classifyAircraftRole(aircraftType: string | null | undefined): {
 export function naturalEventColor(event: { category?: string; kind?: string }): string {
   const category = (event.category || "").toLowerCase();
   const kind = (event.kind || "").toLowerCase();
-  if (category.includes("red")) return "#ff5c5c";
-  if (category.includes("orange")) return "#ff9f2e";
-  if (kind.includes("tc") || category.includes("cyclone")) return "#9d7bea";
-  if (kind.includes("fl") || category.includes("flood")) return "#5aa7ff";
-  if (kind.includes("dr") || category.includes("drought")) return "#e2b75e";
-  if (kind.includes("wf") || category.includes("wildfire")) return "#ff6b45";
-  if (kind.includes("vo") || category.includes("volcano")) return "#ff7a59";
-  if (kind.includes("eq") || category.includes("earthquake")) return "#ff9f2e";
-  return "#30d158";
+  // Category hues are deliberately outside the exact incident-severity color scale;
+  // reference/caution geometry and labels carry the non-incident meaning.
+  if (category.includes("red")) return "#C65D9E";
+  if (category.includes("orange")) return "#D99041";
+  if (kind.includes("tc") || category.includes("cyclone")) return "#5A9BD4";
+  if (kind.includes("fl") || category.includes("flood")) return "#4DB6AC";
+  if (kind.includes("dr") || category.includes("drought")) return "#D8B84E";
+  if (kind.includes("wf") || category.includes("wildfire")) return "#C9555C";
+  if (kind.includes("vo") || category.includes("volcano")) return "#9B72B0";
+  if (kind.includes("eq") || category.includes("earthquake")) return "#9C7A4A";
+  return "#5DAB72";
 }
 
 export function getTimeWindowHours(timeWindow: TimeWindowKey): number {

@@ -12,6 +12,7 @@ export type RingAnimationMode = "animated" | "slow" | "static";
 
 export interface GlobeRenderCaps {
   incidents: number;
+  incidentUncertainty: number;
   militaryAircraft: number;
   civilAircraft: number;
   vessels: number;
@@ -93,6 +94,7 @@ export function satellitePropagationIntervalMs(tier: RenderQualityTier): number 
 const BASE_CAPS: Record<RenderDetailLevel, GlobeRenderCaps> = {
   0: {
     incidents: 190,
+    incidentUncertainty: 48,
     militaryAircraft: 120,
     civilAircraft: 260,
     vessels: 380,
@@ -110,6 +112,7 @@ const BASE_CAPS: Record<RenderDetailLevel, GlobeRenderCaps> = {
   },
   1: {
     incidents: 320,
+    incidentUncertainty: 76,
     militaryAircraft: 190,
     civilAircraft: 480,
     vessels: 650,
@@ -127,6 +130,7 @@ const BASE_CAPS: Record<RenderDetailLevel, GlobeRenderCaps> = {
   },
   2: {
     incidents: 430,
+    incidentUncertainty: 110,
     militaryAircraft: 240,
     civilAircraft: 700,
     vessels: 900,
@@ -153,6 +157,7 @@ const TIER_CAP_SCALE: Record<RenderQualityTier, number> = {
 
 const MIN_CAPS: GlobeRenderCaps = {
   incidents: 30,
+  incidentUncertainty: 8,
   militaryAircraft: 12,
   civilAircraft: 25,
   vessels: 25,
@@ -173,6 +178,7 @@ function scaleCaps(base: GlobeRenderCaps, tier: RenderQualityTier): GlobeRenderC
   const scale = TIER_CAP_SCALE[tier];
   return {
     incidents: Math.max(MIN_CAPS.incidents, Math.round(base.incidents * scale)),
+    incidentUncertainty: Math.max(MIN_CAPS.incidentUncertainty, Math.round(base.incidentUncertainty * scale)),
     militaryAircraft: Math.max(MIN_CAPS.militaryAircraft, Math.round(base.militaryAircraft * scale)),
     civilAircraft: Math.max(MIN_CAPS.civilAircraft, Math.round(base.civilAircraft * scale)),
     vessels: Math.max(MIN_CAPS.vessels, Math.round(base.vessels * scale)),
@@ -806,6 +812,7 @@ export function accountForCappedLayer(total: number, rendered: number, cap: numb
 
 export type RenderAccountKey =
   | "incidents"
+  | "incidentUncertainty"
   | "militaryAircraft"
   | "civilAircraft"
   | "vessels"
@@ -823,6 +830,7 @@ export type RenderAccountKey =
 
 export const RENDER_ACCOUNT_KEYS: RenderAccountKey[] = [
   "incidents",
+  "incidentUncertainty",
   "militaryAircraft",
   "civilAircraft",
   "vessels",

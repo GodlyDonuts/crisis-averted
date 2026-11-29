@@ -906,7 +906,7 @@ export default function GodEyeCommandCenter() {
           {incidentPanelOpen ? <ChevronsRight className="h-4 w-4" /> : <ChevronsLeft className="h-4 w-4" />}
         </button>
 
-        <MapLegend freshnessSummary={layerFreshnessSummary.text} layerFreshness={layerFreshness} />
+        <MapLegend freshnessSummary={layerFreshnessSummary.text} layerFreshness={layerFreshness} renderStatusStore={globeRenderStatusStore} />
 
         <ControlDeck
           timeWindow={filters.timeWindow}

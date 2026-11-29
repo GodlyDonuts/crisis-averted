@@ -50,6 +50,17 @@ import {
 } from "@/lib/freshness";
 import type { LayerFreshnessStatusMap } from "@/lib/snapshotFreshness";
 import {
+  INCIDENT_RADIUS_BINDING,
+  NON_INCIDENT_SPATIAL_SEMANTICS,
+  buildIncidentUncertaintyGeometry,
+  classifyIncidentSpatialPrecision,
+  classifyNaturalEventSpatialPrecision,
+  geodesicCirclePoints,
+  INCIDENT_HEATMAP_SPATIAL_WEIGHTS,
+  incidentSpatialSummaryLine,
+  type IncidentSpatialAssessment,
+} from "@/lib/spatialPrecision";
+import {
   FrameBudgetController,
   accountForCappedLayer,
   accountFromSelection,
@@ -227,16 +238,20 @@ interface SignalArc {
   endLng: number;
   severity: SeverityKey;
   altitude: number;
+  tooltip: string;
 }
 
 interface BorderPath {
   points: [number, number, number][];
   intensity: number;
-  kind?: "border" | "aircraft" | "gps" | "internetOutage";
+  kind?: "border" | "aircraft" | "gps" | "internetOutage" | "incidentUncertainty" | "gdeltReference" | "reliefwebReference" | "naturalReference" | "naturalCaution";
   tooltip?: string;
   trackColor?: string;
   gpsCell?: GpsInterferenceCell;
   outageMarker?: InternetOutageMarker;
+  incidentEvent?: ConflictEvent;
+  incidentSpatialAssessment?: IncidentSpatialAssessment;
+  referenceMeaning?: string;
 }
 
 type GeoJsonPosition = [number, number];
@@ -509,7 +524,7 @@ function internetOutageTooltip(marker: InternetOutageMarker, nowMs = Number.NaN)
   const additional = marker.events.length > 3
     ? `<div class="godseye-tooltip__meta">+${marker.events.length - 3} additional detection record${marker.events.length - 3 === 1 ? "" : "s"} at this entity</div>`
     : "";
-  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#75bdd1">${scope}</div><div class="godseye-tooltip__title">${escapeHtml(location)}</div><div class="godseye-tooltip__meta">${marker.events.length} IODA detection record${marker.events.length === 1 ? "" : "s"} grouped only for display · ${escapeHtml(marker.datasourceMethods.join(" · "))}</div>${detectionLines}${additional}<div class="godseye-tooltip__meta">Scores are source-specific measurements, not cross-source severity. Records are not merged into a single incident.</div><div class="godseye-tooltip__meta">${escapeHtml(marker.coordinateNote)}</div><div class="godseye-tooltip__meta">IODA macroscopic connectivity evidence; no cause, intent, or shutdown attribution is implied.</div></div>`;
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#75bdd1">${scope}</div><div class="godseye-tooltip__title">${escapeHtml(location)}</div><div class="godseye-tooltip__meta">${marker.events.length} IODA detection record${marker.events.length === 1 ? "" : "s"} grouped only for display · ${escapeHtml(marker.datasourceMethods.join(" · "))}</div>${detectionLines}${additional}<div class="godseye-tooltip__meta">Scores are source-specific measurements, not cross-source severity. Records are not merged into a single incident.</div><div class="godseye-tooltip__meta">coordinatePrecision ${escapeHtml(marker.coordinatePrecision)} · exact reference coordinate ${marker.lat.toFixed(6)}, ${marker.lng.toFixed(6)}</div><div class="godseye-tooltip__meta">${escapeHtml(marker.coordinateNote)}</div><div class="godseye-tooltip__meta">IODA macroscopic connectivity evidence; no cause, intent, or shutdown attribution is implied.</div></div>`;
 }
 
 const internetOutageReticleCache = new WeakMap<InternetOutageMarker, BorderPath>();
@@ -617,7 +632,7 @@ function gdeltNewsTooltip(marker: GdeltNewsLocationMarker, nowMs = Number.NaN): 
   const themeList = marker.themes.map((theme) => theme.toLowerCase().replace(/_/g, " ")).join(", ");
   const newest = markerNewestTimestamp(marker.mentions.flatMap((mention) => [mention.seenAt, mention.slotTime]));
   const freshness = classifyTimestamp({ timestamp: newest, nowMs, policy: DOMAIN_FRESHNESS_POLICIES["media-attention"], timeLabel: "newest media observation" });
-  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#9fb0c9">CONFLICT-NEWS MEDIA MENTION · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.locationName)}</div><div class="godseye-tooltip__meta">${articleCount} article${articleCount === 1 ? "" : "s"} mention${articleCount === 1 ? "s" : ""} this location within a sentence or two of automated conflict-theme tags (${escapeHtml(themeList)})</div>${freshnessTooltipHtml(freshness, "newest media observation")}${articleLines}${additional}<div class="godseye-tooltip__meta">${escapeHtml(GDELT_NEWS_PRECISION_LANGUAGE[marker.coordinatePrecision])}</div><div class="godseye-tooltip__meta">Media-attention geography only: no event is confirmed at this point. GDELT geocoding, translation, and theme tagging are automated and error-prone. Source: GDELT GKG 2.1 feeds · The GDELT Project.</div></div>`;
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#9fb0c9">CONFLICT-NEWS MEDIA MENTION · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.locationName)}</div><div class="godseye-tooltip__meta">${articleCount} article${articleCount === 1 ? "" : "s"} mention${articleCount === 1 ? "s" : ""} this location within a sentence or two of automated conflict-theme tags (${escapeHtml(themeList)})</div>${freshnessTooltipHtml(freshness, "newest media observation")}${articleLines}${additional}<div class="godseye-tooltip__meta">GDELT locationType ${marker.locationType} · coordinatePrecision ${escapeHtml(marker.coordinatePrecision)} · exact gazetteer coordinate ${marker.lat.toFixed(6)}, ${marker.lng.toFixed(6)}</div><div class="godseye-tooltip__meta">${escapeHtml(GDELT_NEWS_PRECISION_LANGUAGE[marker.coordinatePrecision])}</div><div class="godseye-tooltip__meta">Media-attention geography only: no event is confirmed at this point. GDELT geocoding, translation, and theme tagging are automated and error-prone. Source: GDELT GKG 2.1 feeds · The GDELT Project.</div></div>`;
 }
 
 
@@ -662,22 +677,58 @@ function reliefwebTooltip(marker: ReliefWebLocationMarker, nowMs = Number.NaN): 
   const additional = marker.records.length > 3 ? `<div class="godseye-tooltip__meta">+${marker.records.length - 3} additional ReliefWeb metadata record${marker.records.length - 3 === 1 ? "" : "s"} at this national centroid</div>` : "";
   const newest = markerNewestTimestamp(marker.records.flatMap((record) => [record.publisherTimestamp, record.dates?.changed, record.dates?.created, record.dates?.original]));
   const freshness = classifyTimestamp({ timestamp: newest, nowMs, policy: DOMAIN_FRESHNESS_POLICIES["humanitarian-context"], timeLabel: "newest report metadata" });
-  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#7dd8d0">HUMANITARIAN INTELLIGENCE · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.countryName)}</div><div class="godseye-tooltip__meta">${marker.records.length} ReliefWeb disaster/report metadata record${marker.records.length === 1 ? "" : "s"} grouped only because they share a country centroid</div>${freshnessTooltipHtml(freshness, "newest report metadata")}${lines}${additional}<div class="godseye-tooltip__meta">Symbolic ReliefWeb country-centroid placement only — not a report location, incident point, disaster footprint, or verification of impact. Narrative, attachments, and images are deliberately not redistributed; open ReliefWeb for source material.</div></div>`;
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#7dd8d0">HUMANITARIAN INTELLIGENCE · NOT A VERIFIED INCIDENT</div><div class="godseye-tooltip__title">${escapeHtml(marker.countryName)}</div><div class="godseye-tooltip__meta">${marker.records.length} ReliefWeb disaster/report metadata record${marker.records.length === 1 ? "" : "s"} grouped only because they share a country centroid</div>${freshnessTooltipHtml(freshness, "newest report metadata")}${lines}${additional}<div class="godseye-tooltip__meta">location.precision country-centroid · exact centroid coordinate ${marker.lat.toFixed(6)}, ${marker.lng.toFixed(6)}</div><div class="godseye-tooltip__meta">Symbolic ReliefWeb country-centroid placement only — not a report location, incident point, disaster footprint, or verification of impact. Narrative, attachments, and images are deliberately not redistributed; open ReliefWeb for source material.</div></div>`;
 }
 
-function severityPointRadius(event: ConflictEvent, selected: boolean): number {
-  if (selected) return 0.23;
-  const base = event.severity === "critical" ? 0.12 : event.severity === "high" ? 0.094 : event.severity === "medium" ? 0.066 : event.severity === "low" ? 0.05 : 0.05;
-  return base + event.intensity * 0.042;
+function incidentPointRadius(event: ConflictEvent): number {
+  // Radius is bound to heuristic intensity only. Severity remains color-only and spatial
+  // precision remains geometry-only, so no single visual channel silently mixes variables.
+  return INCIDENT_RADIUS_BINDING.min + Math.min(1, Math.max(0, event.intensity)) * (INCIDENT_RADIUS_BINDING.max - INCIDENT_RADIUS_BINDING.min);
 }
 
-function colorWithAlpha(hexColor: string, alpha: number): string {
-  const hex = hexColor.replace("#", "");
-  if (!/^[0-9a-f]{6}$/i.test(hex)) return hexColor;
-  const red = parseInt(hex.slice(0, 2), 16);
-  const green = parseInt(hex.slice(2, 4), 16);
-  const blue = parseInt(hex.slice(4, 6), 16);
-  return `rgba(${red},${green},${blue},${alpha})`;
+const incidentSpatialAssessmentCache = new WeakMap<ConflictEvent, IncidentSpatialAssessment>();
+function incidentSpatialAssessmentFor(event: ConflictEvent): IncidentSpatialAssessment {
+  const cached = incidentSpatialAssessmentCache.get(event);
+  if (cached) return cached;
+  const assessment = classifyIncidentSpatialPrecision(event);
+  incidentSpatialAssessmentCache.set(event, assessment);
+  return assessment;
+}
+
+function incidentUncertaintyPath(event: ConflictEvent, geometry: ReturnType<typeof buildIncidentUncertaintyGeometry>[number]): BorderPath {
+  const assessment = incidentSpatialAssessmentFor(event);
+  return {
+    points: geometry.points,
+    intensity: 0,
+    kind: "incidentUncertainty",
+    incidentEvent: event,
+    incidentSpatialAssessment: assessment,
+    referenceMeaning: geometry.meaning,
+    tooltip: `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#f0c36d">SPATIAL PRECISION / UNCERTAINTY</div><div class="godseye-tooltip__title">${escapeHtml(event.title)}</div><div class="godseye-tooltip__meta">${escapeHtml(incidentSpatialSummaryLine(assessment))}</div><div class="godseye-tooltip__meta">Stored coordinate ${event.lat.toFixed(5)}, ${event.lng.toFixed(5)} retained exactly · source field ${escapeHtml(assessment.sourceField ?? "none")}: ${escapeHtml(assessment.sourceValueMeaning)}</div></div>`,
+  };
+}
+
+function referenceRingPaths(
+  lat: number,
+  lng: number,
+  kind: NonNullable<BorderPath["kind"]>,
+  referenceMeaning: string,
+  tooltip: string,
+  radiusKm: number,
+  dashCount: number,
+  dutyCycle: number,
+): BorderPath[] {
+  const paths: BorderPath[] = [];
+  for (let dash = 0; dash < dashCount; dash += 1) {
+    paths.push({
+      points: geodesicCirclePoints(lat, lng, radiusKm, 0.011, 7, dash / dashCount, (dash + dutyCycle) / dashCount),
+      intensity: 0,
+      kind,
+      referenceMeaning,
+      tooltip,
+    });
+  }
+  return paths;
 }
 
 function unresolvedWindowIntersectsPlaybackFrame(event: ConflictEvent, playbackFrame: GodEyePlaybackFrame | null | undefined): boolean {
@@ -697,7 +748,7 @@ function buildSignalArcs(events: ConflictEvent[], theaters: ConflictTheater[], s
 
   for (const theater of relevantTheaters) {
     const theaterEvents = events
-      .filter((event) => event.theater === theater.slug)
+      .filter((event) => event.theater === theater.slug && classifyIncidentSpatialPrecision(event).scaleRank <= 3)
       .sort((a, b) => b.occurredAt - a.occurredAt)
       .slice(0, 7);
 
@@ -714,6 +765,7 @@ function buildSignalArcs(events: ConflictEvent[], theaters: ConflictTheater[], s
         endLng: end.lng,
         severity: start.severity,
         altitude: Math.min(0.24, 0.07 + distance / 240),
+        tooltip: `Temporal incident-sequence signal — not movement, causality, or a verified route. Endpoints preserve source coordinates: ${escapeHtml(classifyIncidentSpatialPrecision(start).label)} at ${start.lat.toFixed(6)}, ${start.lng.toFixed(6)} → ${escapeHtml(classifyIncidentSpatialPrecision(end).label)} at ${end.lat.toFixed(6)}, ${end.lng.toFixed(6)}. Province/linear/country/offshore/unknown-precision incidents are excluded from this layer.`,
       });
     }
   }
@@ -788,7 +840,7 @@ function gpsInterferenceTooltip(cell: GpsInterferenceCell, nowMs = Number.NaN): 
     timeLabel: "daily interference-grid date",
   });
   const resolution = cell.observedAtResolution === "day" || !cell.observedAtResolution ? "day-resolution publisher date; no intra-day measurement time is supplied" : "publisher timestamp";
-  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#ff8a00">GPS/GNSS INTERFERENCE</div><div class="godseye-tooltip__title">${Math.round(cell.affectedShare * 100)}% affected aircraft</div><div class="godseye-tooltip__meta">${cell.badAircraft}/${cell.aircraftCount} aircraft reporting interference · gpsjam.org</div>${freshnessTooltipHtml(assessment, "daily interference-grid date")}<div class="godseye-tooltip__meta">${escapeHtml(resolution)}; cell area is aviation-derived measurement evidence, not minute-level interference proof.</div></div>`;
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#CC79A7">GPS/GNSS INTERFERENCE H3 CELL</div><div class="godseye-tooltip__title">${Math.round(cell.affectedShare * 100)}% affected aircraft</div><div class="godseye-tooltip__meta">H3 cell ${escapeHtml(cell.hex)} · ${cell.badAircraft} bad / ${cell.goodAircraft} good / ${cell.aircraftCount} total aircraft reports · gpsjam.org</div>${freshnessTooltipHtml(assessment, "daily interference-grid date")}<div class="godseye-tooltip__meta">${escapeHtml(resolution)}; native H3 cell boundary is aviation-derived aggregate measurement evidence, not a point incident, exact jammer location, or minute-level interference proof.</div></div>`;
 }
 
 function buildOrbitPosition(radius: number, angle: number, inclination: number): Vector3 {
@@ -962,6 +1014,46 @@ export default function GodEyeGlobe({
     );
   }, [events, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.incidents, selectedEvent, wasmCore, wasmIncidentPriorityOrder]);
   const interactiveEvents = incidentSelection.selected;
+
+  // Spatial-uncertainty geometry is independently budgeted; central incident points stay clickable even when their rings/reticles are culled. The exact count
+  // is disclosed in the adaptive render ledger rather than hidden as a styling limitation.
+  const incidentUncertaintyCandidates = useMemo(() => events.flatMap((event) => {
+    const assessment = incidentSpatialAssessmentFor(event);
+    return assessment.requiresUncertaintyGeometry ? [{ event, assessment }] : [];
+  }), [events]);
+  const incidentUncertaintySelection = useMemo(() => {
+    const renderedIncidentIds = new Set(interactiveEvents.map((event) => event.id));
+    const pool = incidentUncertaintyCandidates.filter(({ event }) => renderedIncidentIds.has(event.id));
+    const ordered = [...pool].sort((a, b) =>
+      Number(b.event.id === selectedEvent?.id) - Number(a.event.id === selectedEvent?.id)
+      || (b.assessment.scaleRank - a.assessment.scaleRank)
+      || (b.event.intensity - a.event.intensity)
+      || (b.event.occurredAt - a.event.occurredAt)
+      || a.event.id.localeCompare(b.event.id)
+    );
+    const cap = renderProfile.caps.incidentUncertainty;
+    let rendered = ordered.slice(0, cap);
+    const selectedCandidate = selectedEvent ? ordered.find(({ event }) => event.id === selectedEvent.id) : undefined;
+    let forcedIncluded = 0;
+    if (selectedCandidate && !rendered.some(({ event }) => event.id === selectedCandidate.event.id)) {
+      rendered = rendered.length > 0 ? [...rendered.slice(0, Math.max(0, cap - 1)), selectedCandidate] : [selectedCandidate];
+      forcedIncluded = 1;
+    }
+    return {
+      candidates: incidentUncertaintyCandidates,
+      rendered,
+      account: {
+        // The ledger measures uncertainty-geometry culling among the incident points that are
+        // themselves renderable. Incident-point viewport/capacity omissions are accounted in the
+        // separate incidents ledger, so they are not silently double-counted as uncertainty culling.
+        ...accountForCappedLayer(pool.length, rendered.length, cap),
+        forcedIncluded,
+      },
+    };
+  }, [incidentUncertaintyCandidates, interactiveEvents, renderProfile.caps.incidentUncertainty, selectedEvent]);
+  const incidentUncertaintyPaths = useMemo((): BorderPath[] => incidentUncertaintySelection.rendered.flatMap(({ event }) =>
+    buildIncidentUncertaintyGeometry(event.lat, event.lng, incidentSpatialAssessmentFor(event), 0.009).map((geometry) => incidentUncertaintyPath(event, geometry))
+  ), [incidentUncertaintySelection]);
 
 
   const alertCandidates = useMemo(() => {
@@ -1201,6 +1293,29 @@ export default function GodEyeGlobe({
     detailLevel,
     cap: renderProfile.caps.naturalEvents,
   }), [naturalEvents, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.naturalEvents]);
+  const gdeltReferencePaths = useMemo((): BorderPath[] => gdeltNewsSelection.selected.flatMap((marker) => {
+    const centroid = GDELT_NEWS_PRECISION_RANK[marker.coordinatePrecision] === 1;
+    return referenceRingPaths(
+      marker.lat,
+      marker.lng,
+      "gdeltReference",
+      NON_INCIDENT_SPATIAL_SEMANTICS.gdeltGeoNews.spatialMeaning,
+      gdeltNewsTooltip(marker, freshnessNowMs),
+      centroid ? 45 : 26,
+      centroid ? 10 : 16,
+      centroid ? 0.46 : 0.24,
+    );
+  }), [gdeltNewsSelection, freshnessNowMs]);
+  const reliefwebReferencePaths = useMemo((): BorderPath[] => reliefwebSelection.selected.flatMap((marker) =>
+    referenceRingPaths(marker.lat, marker.lng, "reliefwebReference", NON_INCIDENT_SPATIAL_SEMANTICS.reliefwebHumanitarian.spatialMeaning, reliefwebTooltip(marker, freshnessNowMs), 62, 8, 0.56)
+  ), [reliefwebSelection, freshnessNowMs]);
+  const naturalCautionPaths = useMemo((): BorderPath[] => naturalSelection.selected.flatMap((event) => {
+    const assessment = classifyNaturalEventSpatialPrecision(event);
+    const caution = assessment.requiresCautionGeometry;
+    const eyebrow = caution ? "ENVIRONMENTAL COORDINATE CAUTION" : "ENVIRONMENTAL POINT REFERENCE";
+    const color = caution ? "#e2b75e" : "#009E73";
+    return referenceRingPaths(event.lat, event.lng, caution ? "naturalCaution" : "naturalReference", assessment.coordinateMeaning, `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${color}">${eyebrow}</div><div class="godseye-tooltip__title">${escapeHtml(event.title)}</div><div class="godseye-tooltip__meta">${escapeHtml(assessment.coordinateMeaning)}</div><div class="godseye-tooltip__meta">${escapeHtml(event.coordinateNote ?? assessment.label)}</div></div>`, caution ? 34 : 24, caution ? 16 : 12, caution ? 0.3 : 0.24);
+  }), [naturalSelection]);
   const satelliteSelection = useMemo(() => selectViewportAdaptiveItems(satellitePositions, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
@@ -1556,10 +1671,7 @@ export default function GodEyeGlobe({
 
   // Shared transition/tooltip/click callbacks keep per-layer effects narrow and preserve point identity.
   const transitionMs = useCallback((duration: number) => reducedMotion ? 0 : duration, [reducedMotion]);
-  const pointColor = useCallback((event: ConflictEvent) => {
-    const baseColor = SEVERITY_META[event.severity].color;
-    return unresolvedWindowIntersectsPlaybackFrame(event, playbackFrame) ? colorWithAlpha(baseColor, 0.48) : baseColor;
-  }, [playbackFrame]);
+  const pointColor = useCallback((event: ConflictEvent) => SEVERITY_META[event.severity].color, []);
   const ringBeaconCandidates = useMemo(() => events
     .filter((event) => event.severity === "critical" || event.severity === "high" || event.intensity > 0.62)
     .sort((a, b) => (b.intensity - a.intensity) || (b.occurredAt - a.occurredAt) || a.id.localeCompare(b.id)),
@@ -1602,7 +1714,9 @@ export default function GodEyeGlobe({
           const color = naturalEventColor(naturalEvent);
           const sourceLabel = naturalEvent.id.startsWith("gdacs-") ? "GDACS" : naturalEvent.id.startsWith("usgs-") ? "USGS" : naturalEvent.id.toLowerCase().startsWith("noaa-") ? "NOAA/NWS" : naturalEvent.id.toLowerCase().startsWith("firms-") ? "NASA FIRMS" : "NASA EONET";
           const freshness = classifyTimestamp({ timestamp: naturalEvent.occurredAt, nowMs: freshnessNowMs, policy: naturalEventFreshnessPolicy(naturalEvent.id), timeLabel: "event time" });
-          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${color}">${escapeHtml(naturalEvent.category.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(naturalEvent.title)}</div><div class="godseye-tooltip__meta">${naturalEvent.magnitude ? `${naturalEvent.magnitude}${naturalEvent.magnitudeUnit || ""} · ` : ""}${sourceLabel}</div>${freshnessTooltipHtml(freshness, "event time")}<div class="godseye-tooltip__meta">Event time is occurrence/update time for a fixed environmental record; it is not feed retrieval time and older fixed events are not extrapolated.</div></div>`;
+          const spatialAssessment = classifyNaturalEventSpatialPrecision(naturalEvent);
+          const coordinateText = naturalEvent.coordinateNote ?? spatialAssessment.coordinateMeaning;
+          return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${color}">${escapeHtml(naturalEvent.category.toUpperCase())}</div><div class="godseye-tooltip__title">${escapeHtml(naturalEvent.title)}</div><div class="godseye-tooltip__meta">${naturalEvent.magnitude ? `${naturalEvent.magnitude}${naturalEvent.magnitudeUnit || ""} · ` : ""}${sourceLabel}</div>${freshnessTooltipHtml(freshness, "event time")}<div class="godseye-tooltip__meta">${escapeHtml(spatialAssessment.label)} · ${escapeHtml(coordinateText)}</div><div class="godseye-tooltip__meta">Exact stored coordinate ${naturalEvent.lat.toFixed(5)}, ${naturalEvent.lng.toFixed(5)} · geometry ${escapeHtml(naturalEvent.geometryType ?? "not supplied")}</div><div class="godseye-tooltip__meta">Event time is occurrence/update time for a fixed environmental record; it is not feed retrieval time and older fixed events are not extrapolated.</div></div>`;
         }
         if ((point as GlobePointObject).objectKind === "internetOutage") {
           return internetOutageTooltip(point as InternetOutageMarker, freshnessNowMs);
@@ -1618,6 +1732,7 @@ export default function GodEyeGlobe({
         const corroboration = conflictEvent.incident && conflictEvent.incident.memberCount > 1
           ? `<div class="godseye-tooltip__meta">${conflictEvent.incident.memberCount} linked reports · ${conflictEvent.incident.independentFamilyCount} independent source ${conflictEvent.incident.independentFamilyCount === 1 ? "family" : "families"} · ${escapeHtml(conflictEvent.incident.confidence)}</div>`
           : "";
+        const spatialAssessment = incidentSpatialAssessmentFor(conflictEvent);
         const occurrence = resolveIncidentOccurrenceWindow(conflictEvent);
         const unresolvedNow = unresolvedWindowIntersectsPlaybackFrame(conflictEvent, playbackFrame);
         const occurrenceLine = occurrence
@@ -1628,6 +1743,8 @@ export default function GodEyeGlobe({
             <div class="godseye-tooltip__eyebrow" style="color:${severity.color}">${severity.label.toUpperCase()} / ${escapeHtml(normalizeCategory(conflictEvent.category)).toUpperCase()}</div>
             <div class="godseye-tooltip__title">${escapeHtml(conflictEvent.title)}</div>
             <div class="godseye-tooltip__meta">${escapeHtml(conflictEvent.country)} · ${escapeHtml(conflictEvent.conflict)} · ${formatRelativeTime(conflictEvent.occurredAt)}</div>
+            <div class="godseye-tooltip__meta">${escapeHtml(incidentSpatialSummaryLine(spatialAssessment))}</div>
+            <div class="godseye-tooltip__meta">Stored coordinate ${conflictEvent.lat.toFixed(5)}, ${conflictEvent.lng.toFixed(5)} retained exactly · ${escapeHtml(spatialAssessment.sourceField ?? "no precision field")}: ${escapeHtml(spatialAssessment.sourceValueMeaning)}</div>
             ${occurrenceLine}
             ${corroboration}
           </div>
@@ -1660,7 +1777,8 @@ export default function GodEyeGlobe({
         .heatmapPointWeight((event) => {
           const conflictEvent = event as ConflictEvent;
           const unresolvedWeight = unresolvedWindowIntersectsPlaybackFrame(conflictEvent, playbackFrame) ? 0.58 : 1;
-          return (0.22 + conflictEvent.intensity * 1.12) * unresolvedWeight;
+          const spatialWeight = INCIDENT_HEATMAP_SPATIAL_WEIGHTS[incidentSpatialAssessmentFor(conflictEvent).precisionClass];
+          return (0.22 + conflictEvent.intensity * 1.12) * spatialWeight * unresolvedWeight;
         })
         .heatmapBandwidth(1.42)
         .heatmapColorSaturation(1.35)
@@ -1668,9 +1786,9 @@ export default function GodEyeGlobe({
         .heatmapTopAltitude(GLOBE_RADIUS_ALTITUDE * 1.4)
         .heatmapColorFn(() => (t: number) => {
           const alpha = Math.min(0.42, 0.04 + t * 0.38);
-          if (t > 0.78) return `rgba(255,45,85,${alpha})`;
-          if (t > 0.48) return `rgba(255,138,0,${alpha * 0.82})`;
-          return `rgba(64,210,255,${alpha * 0.58})`;
+          if (t > 0.78) return `rgba(255,244,214,${alpha})`;
+          if (t > 0.48) return `rgba(226,183,94,${alpha * 0.82})`;
+          return `rgba(126,109,69,${alpha * 0.58})`;
         })
         .heatmapsTransitionDuration(transitionMs(450));
     } else {
@@ -1704,6 +1822,10 @@ export default function GodEyeGlobe({
       ...(layers.maritime ? vesselTracks : []),
       ...(layers.gpsInterference ? gpsInterferencePaths : []),
       ...(layers.internetOutages ? internetOutagePaths : []),
+      ...incidentUncertaintyPaths,
+      ...(layers.gdeltGeoNews ? gdeltReferencePaths : []),
+      ...(layers.reliefwebHumanitarian ? reliefwebReferencePaths : []),
+      ...(layers.environmental ? naturalCautionPaths : []),
     ];
     const resolution = renderProfile.pathResolution;
     const transition = transitionMs(300);
@@ -1739,7 +1861,7 @@ export default function GodEyeGlobe({
         .pathColor((path: object) => {
           const border = path as BorderPath;
           if (border.kind === "gps") {
-            const baseHex = border.intensity > 0.1 ? "#ff2d55" : border.intensity > 0.04 ? "#ff8a00" : "#ffd166";
+            const baseHex = border.intensity > 0.1 ? "#CC79A7" : border.intensity > 0.04 ? "#E69F00" : "#F0E442";
             const baseAlpha = border.intensity > 0.1 ? 0.5 : border.intensity > 0.04 ? 0.36 : 0.24;
             const assessment = classifyTimestamp({ timestamp: border.gpsCell?.observedAt ?? null, nowMs: freshnessNowRef.current, policy: DOMAIN_FRESHNESS_POLICIES["gps-interference"], timeLabel: "daily interference-grid date" });
             return colorWithFreshness(baseHex, assessment.state, baseAlpha, gpsRetention);
@@ -1749,19 +1871,28 @@ export default function GodEyeGlobe({
             const assessment = classifyTimestamp({ timestamp: newest, nowMs: freshnessNowRef.current, policy: DOMAIN_FRESHNESS_POLICIES["connectivity-outage"], timeLabel: "outage-window end" });
             return colorWithFreshness("#75bdd1", assessment.state, 0.42, internetOutageRetention);
           }
+          if (border.kind === "incidentUncertainty") {
+            if (border.incidentSpatialAssessment?.geometryTreatment === "solid-uncertainty-ring") return "rgba(240,195,109,0.54)";
+            if (border.incidentSpatialAssessment?.geometryTreatment === "reference-reticle") return "rgba(240,195,109,0.44)";
+            return border.incidentSpatialAssessment?.precisionClass === "unknown" ? "rgba(216,199,127,0.34)" : "rgba(240,195,109,0.38)";
+          }
+          if (border.kind === "gdeltReference") return "rgba(109,122,145,0.42)";
+          if (border.kind === "reliefwebReference") return "rgba(125,216,208,0.38)";
+          if (border.kind === "naturalCaution") return "rgba(226,183,94,0.34)";
+          if (border.kind === "naturalReference") return "rgba(0,158,115,0.3)";
           if (border.kind === "aircraft") return ["rgba(184,194,154,0)", border.trackColor ? `${border.trackColor}57` : "rgba(184,194,154,0.34)"];
           return border.intensity > 0.08
             ? `rgba(255,96,110,${0.13 + border.intensity * 0.18})`
             : "rgba(148,210,255,0.105)";
         })
-        .pathStroke((path: object) => (path as BorderPath).kind === "aircraft" ? 0.28 : (path as BorderPath).kind === "gps" ? 0.34 : (path as BorderPath).kind === "internetOutage" ? 0.24 : 0.15)
+        .pathStroke((path: object) => (path as BorderPath).kind === "aircraft" ? 0.28 : (path as BorderPath).kind === "gps" ? 0.34 : (path as BorderPath).kind === "internetOutage" ? 0.24 : (path as BorderPath).kind === "incidentUncertainty" ? 0.2 : (path as BorderPath).kind === "gdeltReference" || (path as BorderPath).kind === "reliefwebReference" || (path as BorderPath).kind === "naturalCaution" || (path as BorderPath).kind === "naturalReference" ? 0.18 : 0.15)
         .pathResolution(renderProfile.pathResolution)
         .pathTransitionDuration(transitionMs(300));
     } else {
       globe.pathsData([]);
     }
 
-  }, [layers.borders, layers.aircraft, layers.civilAviation, layers.maritime, layers.gpsInterference, layers.internetOutages, borderPaths, aircraftTracks, civilAircraftTracks, vesselTracks, gpsInterferencePaths, internetOutagePaths, renderProfile.pathResolution, transitionMs, visualMode, freshnessNowMs, gpsRetention, internetOutageRetention]);
+  }, [layers.borders, layers.aircraft, layers.civilAviation, layers.maritime, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.environmental, borderPaths, aircraftTracks, civilAircraftTracks, vesselTracks, gpsInterferencePaths, internetOutagePaths, incidentUncertaintyPaths, gdeltReferencePaths, reliefwebReferencePaths, naturalCautionPaths, renderProfile.pathResolution, transitionMs, visualMode, freshnessNowMs, gpsRetention, internetOutageRetention]);
 
   // Alert rings are independently capped and can be slowed or made static by the frame budget.
   useEffect(() => {
@@ -1821,6 +1952,7 @@ export default function GodEyeGlobe({
           const color = SEVERITY_META[signal.severity].color;
           return ["rgba(214,168,79,0.018)", color];
         })
+        .arcLabel((arc: object) => (arc as SignalArc).tooltip)
         .arcAltitude((arc) => (arc as SignalArc).altitude)
         .arcStroke(0.24)
         .arcCurveResolution(renderProfile.arcCurveResolution)
@@ -1944,7 +2076,7 @@ export default function GodEyeGlobe({
         }
         return pointColor(object as ConflictEvent);
       })
-      .pointRadius((point) => (point as GlobePointObject).objectKind === "launch" ? 0.074 : (point as GlobePointObject).objectKind === "internetOutage" ? ((point as InternetOutageMarker).entityType === "country" ? 0.066 : 0.047) : (point as GlobePointObject).objectKind === "gdeltNews" ? Math.min(0.074, 0.032 + Math.log1p((point as GdeltNewsLocationMarker).articles.length) * 0.014) : (point as GlobePointObject).objectKind === "reliefweb" ? Math.min(0.082, 0.038 + Math.log1p((point as ReliefWebLocationMarker).records.length) * 0.016 + ((point as ReliefWebLocationMarker).dominantKind === "disaster" ? 0.01 : 0)) : (point as GlobePointObject).objectKind === "natural" ? 0.062 : severityPointRadius(point as ConflictEvent, selectedEvent?.id === (point as ConflictEvent).id) * (unresolvedWindowIntersectsPlaybackFrame(point as ConflictEvent, playbackFrame) ? 0.84 : 1))
+      .pointRadius((point) => (point as GlobePointObject).objectKind === "launch" ? 0.074 : (point as GlobePointObject).objectKind === "internetOutage" ? ((point as InternetOutageMarker).entityType === "country" ? 0.066 : 0.047) : (point as GlobePointObject).objectKind === "gdeltNews" ? Math.min(0.074, 0.032 + Math.log1p((point as GdeltNewsLocationMarker).articles.length) * 0.014) : (point as GlobePointObject).objectKind === "reliefweb" ? Math.min(0.082, 0.038 + Math.log1p((point as ReliefWebLocationMarker).records.length) * 0.016) : (point as GlobePointObject).objectKind === "natural" ? 0.062 : incidentPointRadius(point as ConflictEvent))
       .pointResolution(renderProfile.pointResolution)
       .pointsMerge(false)
       .pointsTransitionDuration(transitionMs(320))
@@ -1964,7 +2096,7 @@ export default function GodEyeGlobe({
         item: tagGlobeObject(item, "aircraft"),
         kind: "aircraft",
         color: colorWithFreshness(classifyAircraftRole(item.aircraftType).color, assessment.state, 1, militaryRetention),
-        size: particleSizeForPointRadius(assessment.state === "stale" ? 0.047 : 0.052),
+        size: particleSizeForPointRadius(0.052),
       };
     });
     return createBatchedParticleGroups(entries);
@@ -1977,7 +2109,7 @@ export default function GodEyeGlobe({
         item: tagGlobeObject(item, "civilAircraft"),
         kind: "civilAircraft",
         color: colorWithFreshness(item.operatorClass.includes("cargo") ? "#f0a84f" : "#9fb7a8", assessment.state, 1, civilRetention),
-        size: particleSizeForPointRadius(assessment.state === "stale" ? 0.032 : 0.035),
+        size: particleSizeForPointRadius(0.035),
       };
     });
     return createBatchedParticleGroups(entries);
@@ -1990,7 +2122,7 @@ export default function GodEyeGlobe({
         item: tagGlobeObject(item, "vessel"),
         kind: "vessel",
         color: colorWithFreshness(item.vesselClass === "Tanker" ? "#d59b6a" : item.vesselClass === "Cargo" ? "#7da6a1" : "#8f9b7d", assessment.state, 1, vesselRetention),
-        size: particleSizeForPointRadius(assessment.state === "stale" ? 0.034 : 0.038),
+        size: particleSizeForPointRadius(0.038),
       };
     });
     return createBatchedParticleGroups(entries);
@@ -2003,7 +2135,7 @@ export default function GodEyeGlobe({
         item: tagGlobeObject(item, "satellite"),
         kind: "satellite",
         color: colorWithFreshness("#d8c77f", tle.assessment.state, 1, orbitalRetention),
-        size: particleSizeForPointRadius(tle.assessment.state === "stale" ? 0.041 : 0.046),
+        size: particleSizeForPointRadius(0.046),
       };
     });
     return createBatchedParticleGroups(entries);
@@ -2087,6 +2219,7 @@ export default function GodEyeGlobe({
     // operator toggles from adaptive culling so summaries never claim off-screen objects.
     const accounts = {
       incidents: accountWithLayerEnabled(accountFromSelection(incidentSelection), true),
+      incidentUncertainty: accountWithLayerEnabled(incidentUncertaintySelection.account, true),
       militaryAircraft: accountWithLayerEnabled(transportRenderAccount(militarySelection, militaryAircraft.length, militaryTransport.entries), layers.aircraft),
       civilAircraft: accountWithLayerEnabled(transportRenderAccount(civilAircraftSelection, aircraft.length, civilTransport.entries), layers.civilAviation),
       vessels: accountWithLayerEnabled(transportRenderAccount(vesselSelection, vessels.length, vesselTransport.entries), layers.maritime),
@@ -2123,7 +2256,7 @@ export default function GodEyeGlobe({
       accounts,
       ...totals,
     });
-  }, [onRenderStatus, incidentSelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
+  }, [onRenderStatus, incidentSelection, incidentUncertaintySelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
 
   // Deterministic quality application: high-DPI budget, bloom, texture filtering, and satellite tile ceilings.
   useEffect(() => {

@@ -1867,6 +1867,48 @@ function booleanOrNull(value) {
   return null;
 }
 
+
+function geoJsonReferenceCoordinate(geometry) {
+  if (!geometry || !Array.isArray(geometry.coordinates)) return null;
+  if (geometry.type === 'Point' && Array.isArray(geometry.coordinates)) {
+    return { coordinate: geometry.coordinates, derivation: 'source point coordinate retained exactly' };
+  }
+  const ring = geometry.type === 'Polygon'
+    ? geometry.coordinates[0]
+    : geometry.type === 'MultiPolygon'
+      ? geometry.coordinates[0]?.[0]
+      : null;
+  if (!Array.isArray(ring) || ring.length < 3) return null;
+  // Planar shoelace centroid in lon/lat space. This is intentionally only a cartographic
+  // area reference, not a geodetic center of mass or hazard footprint measurement.
+  let twiceArea = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let index = 0; index < ring.length - 1; index += 1) {
+    const a = ring[index];
+    const b = ring[index + 1];
+    if (!Array.isArray(a) || !Array.isArray(b)) continue;
+    const cross = a[0] * b[1] - b[0] * a[1];
+    twiceArea += cross;
+    cx += (a[0] + b[0]) * cross;
+    cy += (a[1] + b[1]) * cross;
+  }
+  if (Math.abs(twiceArea) > 1e-12) {
+    return {
+      coordinate: [cx / (3 * twiceArea), cy / (3 * twiceArea)],
+      derivation: 'planar polygon centroid derived from the source alert/event polygon; area reference only',
+    };
+  }
+  const valid = ring.filter((point) => Array.isArray(point) && Number.isFinite(point[0]) && Number.isFinite(point[1]));
+  if (valid.length === 0) return null;
+  const lons = valid.map((point) => point[0]);
+  const lats = valid.map((point) => point[1]);
+  return {
+    coordinate: [(Math.min(...lons) + Math.max(...lons)) / 2, (Math.min(...lats) + Math.max(...lats)) / 2],
+    derivation: 'bounding-box reference derived from the source alert/event polygon; area reference only',
+  };
+}
+
 function identifierTextOrNull(value) {
   const text = textOrNull(value);
   if (text) return text;
@@ -2493,18 +2535,22 @@ try {
   const eonetEvents = (eonet.events ?? []).map((event) => {
     const geometry = [...(event.geometry ?? [])].reverse().find((g) => Array.isArray(g.coordinates));
     if (!geometry) return null;
-    const coords = geometry.type === 'Polygon' ? geometry.coordinates[0]?.[0] : geometry.coordinates;
-    if (!Array.isArray(coords)) return null;
+    const reference = geoJsonReferenceCoordinate(geometry);
+    if (!reference || !Array.isArray(reference.coordinate)) return null;
+    const isPolygon = geometry.type === 'Polygon' || geometry.type === 'MultiPolygon';
     return {
       id: event.id,
       title: event.title,
       category: event.categories?.[0]?.title || 'Natural event',
       kind: (event.categories?.[0]?.id || 'natural').toLowerCase(),
-      lat: coords[1], lng: coords[0],
+      lat: reference.coordinate[1], lng: reference.coordinate[0],
       occurredAt: geometry.date || null,
       magnitude: geometry.magnitudeValue || null,
       magnitudeUnit: geometry.magnitudeUnit || null,
       url: event.sources?.[0]?.url || event.link || null,
+      coordinatePrecision: isPolygon ? 'area-polygon-reference' : 'event-reference-point',
+      coordinateNote: `${reference.derivation}. This is an environmental event reference, never a precise footprint boundary or conflict incident.`,
+      geometryType: geometry.type || null,
     };
   }).filter(Boolean);
   const earthquakes = (usgs.features ?? []).map((feature) => ({
@@ -2515,6 +2561,9 @@ try {
     occurredAt: feature.properties?.time ? new Date(feature.properties.time).toISOString() : null,
     magnitude: feature.properties?.mag || null, magnitudeUnit: 'M',
     url: feature.properties?.url || null,
+    coordinatePrecision: 'instrumented-point',
+    coordinateNote: 'USGS instrumentally estimated earthquake epicenter point; a scientific point estimate, not a conflict incident or damage footprint.',
+    geometryType: feature.geometry?.type || 'Point',
   })).filter((event) => Number.isFinite(event.lat) && Number.isFinite(event.lng));
   const gdacsTypeNames = { EQ: 'Earthquake', TC: 'Tropical cyclone', FL: 'Flood', VO: 'Volcano', DR: 'Drought', WF: 'Wildfire' };
   const gdacsEvents = (gdacs.features ?? []).map((feature) => {
@@ -2533,24 +2582,30 @@ try {
       magnitude: properties.episodealertscore ?? properties.alertscore ?? null,
       magnitudeUnit: 'alert score',
       url: properties.url?.report || properties.url?.details || null,
+      coordinatePrecision: 'event-reference-point',
+      coordinateNote: 'GDACS event/episode representative point; not a measured impact footprint or conflict incident.',
+      geometryType: feature.geometry?.type || 'Point',
     };
   }).filter(Boolean).filter((event) => Number.isFinite(event.lat) && Number.isFinite(event.lng)).slice(0, 30);
   const weatherAlerts = (noaaAlerts.features ?? []).map((feature) => {
     const properties = feature.properties ?? {};
     const geometry = feature.geometry;
     if (!geometry || !Array.isArray(geometry.coordinates)) return null;
-    const first = geometry.type === 'Point' ? geometry.coordinates : geometry.type === 'Polygon' ? geometry.coordinates[0]?.[0] : geometry.type === 'MultiPolygon' ? geometry.coordinates[0]?.[0]?.[0] : null;
-    if (!Array.isArray(first)) return null;
+    const reference = geoJsonReferenceCoordinate(geometry);
+    if (!reference || !Array.isArray(reference.coordinate)) return null;
     return {
-      id: `noaa-${properties.id || properties.event}-${first[0]}`,
+      id: `noaa-${properties.id || properties.event}-${Math.round(reference.coordinate[0] * 10000)}`,
       title: `${properties.event || 'Weather alert'} — ${properties.headline || properties.areaDesc || 'United States'}`,
       category: `NOAA ${properties.severity || 'weather'} alert`,
       kind: 'weather',
-      lat: first[1], lng: first[0],
+      lat: reference.coordinate[1], lng: reference.coordinate[0],
       occurredAt: properties.onset || properties.sent || null,
       magnitude: null,
       magnitudeUnit: null,
       url: properties['@id'] || null,
+      coordinatePrecision: geometry.type === 'Point' ? 'event-reference-point' : 'area-polygon-reference',
+      coordinateNote: `${reference.derivation}. NOAA alert areas are broad administrative/polygon references; this coordinate is never a precise impact origin.`,
+      geometryType: geometry.type || null,
     };
   }).filter(Boolean).filter((event) => Number.isFinite(event.lat) && Number.isFinite(event.lng)).slice(0, 35);
   const seenNaturalIds = new Set();
@@ -2590,6 +2645,9 @@ if (process.env.FIRMS_MAP_KEY) {
         magnitude: Number.isFinite(frp) ? frp : null,
         magnitudeUnit: 'MW FRP',
         url: 'https://firms.modaps.eosdis.nasa.gov/',
+        coordinatePrecision: 'satellite-pixel-centroid',
+        coordinateNote: 'VIIRS active-fire detection plotted at the satellite pixel center/reference coordinate; not the ignition point, fire perimeter, or a conflict incident.',
+        geometryType: 'pixel-centroid',
       };
     }).filter(Boolean).sort((a, b) => (b.magnitude || 0) - (a.magnitude || 0)).slice(0, 180);
     result.naturalEvents = [...result.naturalEvents, ...fires]
@@ -2681,7 +2739,7 @@ if (process.env.ACLED_API_KEY && process.env.ACLED_EMAIL) {
     url.searchParams.set('key', process.env.ACLED_API_KEY);
     url.searchParams.set('email', process.env.ACLED_EMAIL);
     url.searchParams.set('limit', '1200');
-    url.searchParams.set('fields', 'event_id_cnty|event_date|time_precision|event_type|sub_event_type|actor1|actor2|country|admin1|admin2|location|latitude|longitude|geo_precision|source|notes|fatalities');
+    url.searchParams.set('fields', 'event_id_cnty|event_date|time_precision|event_type|sub_event_type|actor1|actor2|country|admin1|admin2|location|latitude|longitude|geo_precision|source|source_scale|notes|fatalities');
     url.searchParams.set('sort', 'event_date DESC');
     const payload = await getJson(url, 32000);
     const acledEvents = (payload.data ?? []).map((event) => {
@@ -2701,6 +2759,30 @@ if (process.env.ACLED_API_KEY && process.env.ACLED_EMAIL) {
         source: 'ACLED',
         note: event.notes || null,
         url: 'https://acleddata.com/',
+        acled: {
+          event_id_cnty: identifierTextOrNull(event.event_id_cnty),
+          event_date: textOrNull(event.event_date),
+          time_precision: integerOrNull(event.time_precision),
+          event_type: textOrNull(event.event_type),
+          sub_event_type: textOrNull(event.sub_event_type),
+          actor1: textOrNull(event.actor1),
+          actor2: textOrNull(event.actor2),
+          country: textOrNull(event.country),
+          admin1: textOrNull(event.admin1),
+          admin2: textOrNull(event.admin2),
+          location: textOrNull(event.location),
+          geo_precision: integerOrNull(event.geo_precision),
+          source: textOrNull(event.source),
+          source_scale: textOrNull(event.source_scale),
+          notes: textOrNull(event.notes),
+          fatalities: Number.isFinite(fatalities) ? fatalities : null,
+          dataset_version: 'authenticated-api-live-query',
+          rationale: [
+            'Coordinates are retained exactly as latitude/longitude decimal degrees from ACLED.',
+            'geo_precision is retained verbatim: 1 means a named locality/landmark centroid or city subsection rather than a street-level origin, 2 is an intermediate/coarser representation, and 3 is province-level or aggregated.',
+            'time_precision is retained verbatim; day-level timestamps are not upgraded to instant precision.',
+          ],
+        },
       };
     }).filter(Boolean);
     result.mapOfWarsEvents = mergeMapOfWarsEventRecords(result.mapOfWarsEvents, acledEvents);

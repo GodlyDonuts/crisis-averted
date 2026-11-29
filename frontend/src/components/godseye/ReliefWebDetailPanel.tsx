@@ -3,6 +3,7 @@
 import { ExternalLink, HandHeart, X } from "lucide-react";
 import type { ReliefWebIngestionMeta, ReliefWebRecord } from "@/types/conflict";
 import { DOMAIN_FRESHNESS_POLICIES, classifyTimestamp, formatAgeCompact, freshnessAssessmentLine } from "@/lib/freshness";
+import { reliefwebSpatialAssessment } from "@/lib/spatialPrecision";
 
 function formatUtc(value: string | null | undefined): string {
   if (!value) return "not supplied";
@@ -34,6 +35,7 @@ export function ReliefWebDetailPanel({ record, meta, nowMs = null, onClose }: { 
   const disasterTypes = [record.primaryType?.name, ...record.disasterTypes.map((type) => type.name)].filter((value, index, values): value is string => Boolean(value) && values.indexOf(value) === index).join(" · ") || "not supplied";
   const themes = record.themes.map((theme) => theme.name).filter(Boolean).join(" · ") || "not supplied";
   const countries = record.countries.map((country) => `${country.name ?? country.iso3}${country.primary ? " (primary)" : ""}`).join(" · ") || record.primaryCountry?.name || "not supplied";
+  const spatial = reliefwebSpatialAssessment(record);
   const retrieval = meta?.status === "preserved"
     ? `preserved prior build · original retrieval ${formatUtc(meta.retrievedAt)} · marked preserved ${formatUtc(meta.preservedAt)}`
     : `build-time retrieval ${formatUtc(meta?.retrievedAt)} · ${meta?.status ?? "metadata unavailable"}`;
@@ -68,7 +70,7 @@ export function ReliefWebDetailPanel({ record, meta, nowMs = null, onClose }: { 
         <Row label="Alert/severity contract">{record.alertMetadata ? `${record.alertMetadata.status} — ${record.alertMetadata.basis}` : "No disaster alert status or humanitarian severity scale supplied; none inferred."}</Row>
         <Row label="Publisher timestamps">created {formatUtc(record.dates.created)} · changed {formatUtc(record.dates.changed)} · original {formatUtc(record.dates.original)} · metadata age {formatAgeCompact(freshness.ageSeconds)}</Row>
         <Row label="Themes/languages">{themes} · {record.languages.map((language) => language.name ?? language.code).filter(Boolean).join(" · ") || "language not supplied"}</Row>
-        <Row label="Location precision">{record.location ? `${record.location.lat.toFixed(3)}, ${record.location.lng.toFixed(3)} · ReliefWeb country centroid for ${record.location.countryName}` : "No authoritative ReliefWeb centroid available; no coordinate fabricated."}<span className="block text-white/42">{record.coordinateNote}</span></Row>
+        <Row label="Location precision">{record.location ? `${record.location.lat.toFixed(6)}, ${record.location.lng.toFixed(6)} · ReliefWeb country centroid for ${record.location.countryName}` : "No authoritative ReliefWeb centroid available; no coordinate fabricated."}<span className="block text-white/42">source field {spatial.sourceField}: {spatial.sourceValue ?? "not supplied"} · {spatial.coordinateMeaning}</span><span className="block text-white/42">{record.coordinateNote}</span></Row>
         <Row label="Ingestion/provenance">{retrieval}<span className="block text-white/42">ReliefWeb API v2, approved build-time appname redacted; serial bounded queries · {meta ? `${meta.ingestedRecordCount} records, ${meta.omittedRecordCount} omitted, ${meta.coordinateAttachedCount} centroid-placed` : "counts unavailable"}</span></Row>
         <Row label="Licensing/redistribution">{record.rights.redistributionNote}</Row>
       </div>

@@ -3,6 +3,7 @@
 import type { ConflictEvent, ConflictTheater, MilitaryAircraft } from "@/types/conflict";
 import { formatRelativeTime, naturalEventColor, SEVERITY_META } from "@/lib/conflictData";
 import { classifyTimestamp, classifyTransportRecords, DOMAIN_FRESHNESS_POLICIES, formatAgeCompact, freshnessVisualTreatment, naturalEventFreshnessPolicy } from "@/lib/freshness";
+import { classifyIncidentSpatialPrecision, classifyNaturalEventSpatialPrecision } from "@/lib/spatialPrecision";
 import type { OsintNaturalEvent } from "@/types/conflict";
 import { AlertTriangle } from "lucide-react";
 
@@ -42,7 +43,7 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
           <div>
             <h1 className="text-sm font-semibold uppercase tracking-[0.18em] text-amber-100">Non-WebGL operations view</h1>
             <p className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-white/42">
-              GPU globe unavailable. Reporting remains accessible through the projected incident lattice. {transport.summary.withheldExpired > 0 ? `${transport.summary.withheldExpired} expired military positions withheld; ` : ""}{transport.summary.stale > 0 ? `${transport.summary.stale} stale last-known positions muted` : "freshness semantics preserved"}
+              GPU globe unavailable. Reporting remains accessible through the projected incident lattice. {transport.summary.withheldExpired > 0 ? `${transport.summary.withheldExpired} expired military positions withheld; ` : ""}{transport.summary.stale > 0 ? `${transport.summary.stale} stale last-known positions muted; ` : ""}freshness and spatial-precision semantics preserved
             </p>
           </div>
         </div>
@@ -66,19 +67,35 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
           })}
           {naturalEvents.slice(0, 50).map((event) => {
             const freshness = classifyTimestamp({ timestamp: event.occurredAt, nowMs: nowMs ?? Number.NaN, policy: naturalEventFreshnessPolicy(event.id), timeLabel: "event time" });
-            return <div key={event.id} title={`${event.title} · event age ${formatAgeCompact(freshness.ageSeconds)}`} className="absolute h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-70" style={{ left: `${projectX(event.lng)}%`, top: `${projectY(event.lat)}%`, backgroundColor: naturalEventColor(event), opacity: 0.7 * freshnessVisualTreatment(freshness.state).alphaScale }} />;
+            const spatial = classifyNaturalEventSpatialPrecision(event);
+            return (
+              <span key={event.id} title={`${event.title} · ${spatial.label} · ${spatial.coordinateMeaning} · exact coordinate ${event.lat.toFixed(6)}, ${event.lng.toFixed(6)} · event age ${formatAgeCompact(freshness.ageSeconds)}`} className="absolute -translate-x-1/2 -translate-y-1/2" style={{ left: `${projectX(event.lng)}%`, top: `${projectY(event.lat)}%` }}>
+                <span aria-hidden="true" className={`pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border ${spatial.requiresCautionGeometry ? "h-4 w-4 border-dashed border-amber-200/45" : "h-3 w-3 border-dotted border-emerald-200/40"}`} />
+                <span className="relative block h-1.5 w-1.5 rounded-full opacity-70" style={{ backgroundColor: naturalEventColor(event), opacity: 0.7 * freshnessVisualTreatment(freshness.state).alphaScale }} />
+              </span>
+            );
           })}
           {plottedEvents.map((event) => {
             const selected = selectedEvent?.id === event.id;
+            const spatial = classifyIncidentSpatialPrecision(event);
+            const uncertaintySize = spatial.precisionClass === "point" ? 0 : spatial.precisionClass === "local-25km" ? 14 : spatial.scaleRank >= 4 ? 28 : spatial.scaleRank === 3 ? 24 : 18;
             return (
-              <button
-                key={event.id}
-                type="button"
-                onClick={() => onEventSelect(event)}
-                aria-label={`${event.title}, ${event.country}, ${event.severity} severity`}
-                className={`absolute z-10 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border transition-transform hover:scale-150 focus:outline-none focus:ring-2 focus:ring-amber-200 ${selected ? "scale-150 border-white" : "border-black/50"}`}
-                style={{ left: `${projectX(event.lng)}%`, top: `${projectY(event.lat)}%`, backgroundColor: SEVERITY_META[event.severity].color }}
-              />
+              <span key={event.id} className="absolute z-10 -translate-x-1/2 -translate-y-1/2" style={{ left: `${projectX(event.lng)}%`, top: `${projectY(event.lat)}%` }} title={spatial.coordinateMeaning}>
+                {uncertaintySize > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border ${spatial.geometryTreatment === "dotted-fuzzy-ring" ? "border-dotted" : "border-dashed"} border-amber-200/52`}
+                    style={{ width: uncertaintySize, height: uncertaintySize }}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => onEventSelect(event)}
+                  aria-label={`${event.title}, ${event.country}, ${event.severity} severity, ${spatial.label}`}
+                  className={`relative block h-2.5 w-2.5 rounded-full border transition-transform hover:scale-150 focus:outline-none focus:ring-2 focus:ring-amber-200 ${selected ? "scale-150 border-white" : "border-black/50"}`}
+                  style={{ backgroundColor: SEVERITY_META[event.severity].color }}
+                />
+              </span>
             );
           })}
         </div>

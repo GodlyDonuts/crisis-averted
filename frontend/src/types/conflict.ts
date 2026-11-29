@@ -158,6 +158,30 @@ export interface IncidentMembership {
   rationale: string[];
 }
 
+
+/** Official ACLED API fields retained with an ingested event. Field names intentionally mirror the ACLED API/codebook. */
+export interface AcledEventMetadata {
+  event_id_cnty: string | null;
+  event_date: string | null;
+  time_precision: number | null;
+  event_type: string | null;
+  sub_event_type: string | null;
+  actor1: string | null;
+  actor2: string | null;
+  country: string | null;
+  admin1: string | null;
+  admin2: string | null;
+  location: string | null;
+  /** ACLED spatial precision code: 1 named locality/landmark centroid, 2 intermediate/coarser representation, 3 province-level or aggregated representation. */
+  geo_precision: number | null;
+  source: string | null;
+  source_scale: string | null;
+  notes: string | null;
+  fatalities: number | null;
+  dataset_version: string;
+  rationale: string[];
+}
+
 export interface ConflictEvent {
   id: string;
   lat: number;
@@ -186,6 +210,7 @@ export interface ConflictEvent {
   /** Source-supported occurrence interval used by deterministic temporal playback. Legacy or test records may omit it; consumers then fall back to conservative inference. */
   occurrence?: IncidentOccurrenceWindow;
   ucdp?: UcdpGedEventMetadata;
+  acled?: AcledEventMetadata;
   /** Publisher family assigned at normalization time; legacy records may omit it and are resolved as "unknown". */
   sourceFamily?: ConflictSourceFamily;
   /** Canonical-incident membership summary, present after the correlation pass. */
@@ -1111,6 +1136,10 @@ export interface OsintNaturalEvent {
   magnitude: number | null;
   magnitudeUnit: string | null;
   url: string | null;
+  /** Optional source-coordinate semantics. Legacy snapshots may omit these fields; consumers then classify conservatively from source identity. */
+  coordinatePrecision?: "instrumented-point" | "satellite-pixel-centroid" | "event-reference-point" | "area-polygon-reference" | "unknown-reference" | null;
+  coordinateNote?: string | null;
+  geometryType?: string | null;
 }
 
 export interface GpsInterferenceCell {
@@ -1139,6 +1168,7 @@ export interface MapOfWarsRawEvent {
   note?: string;
   url?: string;
   ucdp?: UcdpGedEventMetadata;
+  acled?: AcledEventMetadata;
 }
 
 

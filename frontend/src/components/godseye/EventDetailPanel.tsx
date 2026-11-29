@@ -6,6 +6,7 @@ import { RegionalIntel } from "./RegionalIntel";
 import { ConvergenceSection } from "./ConvergenceSection";
 import { estimateEventConfidence, formatCompact, formatRelativeTime, formatUtcTime, normalizeCategory, SEVERITY_META } from "@/lib/conflictData";
 import { formatUtcExact } from "@/lib/incidentTime";
+import { classifyIncidentSpatialPrecision, incidentSpatialSummaryLine } from "@/lib/spatialPrecision";
 
 interface EventDetailPanelProps {
   event: ConflictEvent;
@@ -14,19 +15,6 @@ interface EventDetailPanelProps {
   convergenceCard?: IncidentConvergenceCard | null;
   onClose: () => void;
   onTheaterFocus: (theater: ConflictTheater) => void;
-}
-
-function precisionLabel(precision: number | null): string {
-  switch (precision) {
-    case 1: return "Exact site";
-    case 2: return "Town level";
-    case 3: return "District level";
-    case 4: return "Province level";
-    case 5: return "Linear feature";
-    case 6: return "Country level";
-    case 7: return "Offshore / airspace";
-    default: return "Unspecified";
-  }
 }
 
 function ucdpWherePrecisionLabel(precision: number | null | undefined): string {
@@ -39,6 +27,24 @@ function ucdpWherePrecisionLabel(precision: number | null | undefined): string {
     case 6: return "country-only representation";
     case 7: return "international waters or airspace";
     default: return "unknown location precision";
+  }
+}
+
+function acledGeoPrecisionLabel(precision: number | null | undefined): string {
+  switch (precision) {
+    case 1: return "named locality/landmark centroid or city subsection — not a street-level origin";
+    case 2: return "intermediate spatial precision, coarser than a named locality fix";
+    case 3: return "province-level or aggregated representation";
+    default: return "unknown location precision";
+  }
+}
+
+function acledTimePrecisionLabel(precision: number | null | undefined): string {
+  switch (precision) {
+    case 1: return "exact date";
+    case 2: return "date uncertain within a bounded multi-day range";
+    case 3: return "week-level or broader temporal precision";
+    default: return "unknown time precision";
   }
 }
 
@@ -99,6 +105,7 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
   const threatIndex = Math.round(event.intensity * 100);
   const confidence = estimateEventConfidence(event);
   const occurrence = event.occurrence;
+  const spatialAssessment = classifyIncidentSpatialPrecision(event);
   const occurrenceIsUncertain = Boolean(occurrence && occurrence.precision !== "second");
   const ucdpFatalityIntervalDiscrepancy = Boolean(
     event.ucdp
@@ -115,7 +122,9 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
       ...(occurrence ? [
         `OCCURRENCE WINDOW: ${formatUtcExact(occurrence.start)} → ${formatUtcExact(occurrence.endExclusive)} end-exclusive · ${occurrence.label}`,
       ] : []),
-      `LOCATION: ${event.lat.toFixed(4)}, ${event.lng.toFixed(4)} (${event.country})`,
+      `LOCATION: ${event.lat.toFixed(6)}, ${event.lng.toFixed(6)} (${event.country})`,
+      `SPATIAL PRECISION: ${spatialAssessment.label} — ${spatialAssessment.coordinateMeaning}`,
+      `SPATIAL SOURCE FIELD: ${spatialAssessment.sourceField ?? "none"} = ${spatialAssessment.sourceValue ?? "not supplied"} · ${spatialAssessment.sourceValueMeaning}`,
       `CATEGORY/SEVERITY: ${normalizeCategory(event.category)} / ${event.severity}`,
       `REPORTED KILLED: ${event.killed}; COUNTED CASUALTIES: ${event.countedCasualties}; DISPLACED: ${event.displaced}`,
       `PRIORITY SCORE: ${threatIndex}/100; CONFIDENCE: ${confidence.score}/100 (${confidence.label})`,
@@ -204,7 +213,7 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
           <DetailMetric label="Reported killed" value={event.killed > 0 ? formatCompact(event.killed) : "None reported"} accent={event.killed > 0} />
           <DetailMetric label="Counted casualties" value={event.countedCasualties > 0 ? formatCompact(event.countedCasualties) : "--"} />
           <DetailMetric label="Displaced" value={event.displaced > 0 ? formatCompact(event.displaced) : "--"} />
-          <DetailMetric label="Geo precision" value={event.ucdp ? ucdpWherePrecisionLabel(event.ucdp.where_prec) : precisionLabel(event.precision)} />
+          <DetailMetric label="Geo precision" value={spatialAssessment.label} />
           <DetailMetric label="Confidence" value={`${confidence.score}/100 ${confidence.label}`} accent={confidence.label === "low"} />
         </div>
 
@@ -215,6 +224,12 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
               <p className="text-sm font-medium text-white/86">{event.country}</p>
               <p className="mt-1 font-mono text-[11px] uppercase tracking-[0.12em] text-white/34">
                 {event.lat.toFixed(4)}° / {event.lng.toFixed(4)}°
+              </p>
+              <p className="mt-2 rounded-sm border border-amber-200/12 bg-amber-300/[0.04] px-2 py-1.5 text-[12px] leading-relaxed text-amber-50/62">
+                {incidentSpatialSummaryLine(spatialAssessment)}
+              </p>
+              <p className="mt-1.5 font-mono text-[9px] uppercase leading-relaxed tracking-[0.08em] text-white/32">
+                source field {spatialAssessment.sourceField ?? "none"}: {spatialAssessment.sourceValue ?? "not supplied"} · {spatialAssessment.sourceValueMeaning}
               </p>
               <p className="mt-2 text-sm leading-relaxed text-white/56">{event.conflict}</p>
               {theater && (
@@ -284,6 +299,29 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
                   {event.ucdp.source_article}
                 </p>
               )}
+            </div>
+          </div>
+        )}
+
+        {event.acled && (
+          <div className="mt-4 rounded-sm border border-orange-200/10 bg-orange-300/[0.035] p-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <p className="font-mono text-[10px] uppercase tracking-[0.22em] text-orange-100/52">
+                ACLED source fields
+              </p>
+              <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-white/34">{event.acled.event_id_cnty || "id unavailable"}</span>
+            </div>
+            <div className="mt-3 space-y-2.5 text-[12px] leading-relaxed text-white/60">
+              <p><span className="text-white/34">Event:</span> {event.acled.event_type || "unknown type"} / {event.acled.sub_event_type || "unknown subtype"} · {event.acled.event_date || "date unavailable"}</p>
+              <p><span className="text-white/34">Actors:</span> {event.acled.actor1 || "unknown actor"}{event.acled.actor2 ? ` vs ${event.acled.actor2}` : ""}</p>
+              <p><span className="text-white/34">Location:</span> {event.acled.location || "location unavailable"} · admin1 {event.acled.admin1 || "unavailable"} · admin2 {event.acled.admin2 || "unavailable"}</p>
+              <p><span className="text-white/34">geo_precision:</span> {event.acled.geo_precision ?? "not supplied"} — {acledGeoPrecisionLabel(event.acled.geo_precision)}</p>
+              <p><span className="text-white/34">time_precision:</span> {event.acled.time_precision ?? "not supplied"} — {acledTimePrecisionLabel(event.acled.time_precision)}</p>
+              <p><span className="text-white/34">Fatalities/source:</span> {event.acled.fatalities ?? "unknown"} reported · {event.acled.source || "source unavailable"}{event.acled.source_scale ? ` · ${event.acled.source_scale}` : ""}</p>
+              <p className="font-mono text-[10px] uppercase leading-relaxed tracking-[0.1em] text-orange-100/42">
+                ACLED coordinates identify a central point within the coded named location; even geo_precision 1 is not a street-corner or exact impact origin. Decimal coordinates are preserved, not upgraded.
+              </p>
+              {event.acled.notes && <p className="max-h-28 overflow-y-auto rounded-sm border border-white/8 bg-black/18 p-2 font-mono text-[10px] leading-relaxed text-white/42">{event.acled.notes}</p>}
             </div>
           </div>
         )}

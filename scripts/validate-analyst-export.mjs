@@ -87,10 +87,17 @@ const conflictDataPath = transpileModule(
     '@/lib/incidentTime': './incidentTime.mjs',
   },
 );
+const spatialPrecisionPath = transpileModule(
+  path.join(frontendDir, 'src', 'lib', 'spatialPrecision.ts'),
+  'spatialPrecision.mjs',
+);
 const exportPath = transpileModule(
   path.join(frontendDir, 'src', 'lib', 'analystExport.ts'),
   'analystExport.mjs',
-  { '@/lib/operatorUrlState': './operatorUrlState.mjs' },
+  {
+    '@/lib/operatorUrlState': './operatorUrlState.mjs',
+    '@/lib/spatialPrecision': './spatialPrecision.mjs',
+  },
 );
 
 const incidentTime = await import(pathToFileURL(incidentTimePath).href);
@@ -105,6 +112,7 @@ const {
   ANALYST_EXPORT_SCHEMA_VERSION,
   ANALYST_EXPORT_UNVERIFIED_CAVEAT,
   ANALYST_EXPORT_NO_AUTHORITY_CAVEAT,
+  INCIDENT_CSV_HEADER,
   MAX_EXPORT_INCIDENTS,
   MAX_MARKDOWN_INCIDENT_ROWS,
   analystExportFilename,
@@ -650,7 +658,7 @@ console.log('\nscenario 7: size behavior — safety caps engage with honest trun
   check('markdown discloses summarized row count', big.markdown.includes(`Showing ${MAX_MARKDOWN_INCIDENT_ROWS} of ${MAX_EXPORT_INCIDENTS}`), '');
   check('markdown incident rows are capped', (big.markdown.match(/### \d+\./g) ?? []).length <= MAX_MARKDOWN_INCIDENT_ROWS + 40, String((big.markdown.match(/### \d+\./g) ?? []).length));
   check('json byte size remains linear and bounded for capped input', big.jsonBytes < 30 * 1024 * 1024, `${(big.jsonBytes / 1048576).toFixed(1)}MB`);
-  check('csv row count matches exported incidents plus preamble/header', big.csv.split('\n').length === MAX_EXPORT_INCIDENTS + 5, String(big.csv.split('\n').length));
+  check('csv row count matches exported incidents plus preamble/header', big.csv.split('\n').length === MAX_EXPORT_INCIDENTS + 6, String(big.csv.split('\n').length));
 
   // Cluster with more members than the per-cluster cap.
   const fatMembers = [];
@@ -710,6 +718,15 @@ console.log('\nscenario 9: projection fidelity — no fabricated fields, no drop
   check('missing ucdp projects to null not a fabricated record', projected.ucdp === null);
   check('projection never carries evidence when embedEvidence is false', !('evidence' in projectIncidentForExport(event, false)) || projectIncidentForExport(event, false).evidence === null);
   check('epoch-ms and UTC-iso timestamps are consistent reformatting', projected.occurredAtUtc === new Date(projected.occurredAtMs).toISOString());
+
+  const ucdpSpatial = projectIncidentForExport(makeEvent({ id: 'spatial-ucdp', precision: 2, sourceFamily: 'ucdp', ucdp: { where_prec: 2, dataset_version: 'fixture' } }), true);
+  check('UCDP spatial projection preserves measured 25 km class', ucdpSpatial.spatial.precisionClass === 'local-25km' && ucdpSpatial.spatial.uncertaintyRadiusKm === 25 && ucdpSpatial.spatial.sourceField === 'where_prec', JSON.stringify(ucdpSpatial.spatial));
+  const acledSpatial = projectIncidentForExport(makeEvent({ id: 'spatial-acled', precision: 1, sourceFamily: 'acled', acled: { event_id_cnty: 'TST1', geo_precision: 1, time_precision: 1, location: 'Fixtureville', admin1: 'Fixture admin', admin2: null } }), true);
+  check('ACLED spatial projection remains locality-centroid rather than exact point', acledSpatial.spatial.precisionClass === 'locality-centroid' && acledSpatial.spatial.uncertaintyRadiusKm === null && acledSpatial.spatial.coordinateMeaning.includes('not a street-level incident origin'), JSON.stringify(acledSpatial.spatial));
+  check('ACLED scalar metadata is retained in export projection', acledSpatial.acled?.event_id_cnty === 'TST1' && acledSpatial.acled?.geo_precision === 1 && acledSpatial.acled?.time_precision === 1);
+  check('CSV schema includes spatial and ACLED precision columns', ['spatial_precision_class', 'spatial_source_field', 'spatial_uncertainty_radius_km', 'spatial_caveat', 'acled_geo_precision', 'acled_time_precision'].every((column) => INCIDENT_CSV_HEADER.includes(column)));
+  const spatialArtifacts = buildAnalystExportArtifacts(makeInput({ events: [makeEvent({ id: 'spatial-md', precision: 2, sourceFamily: 'ucdp', ucdp: { where_prec: 2, dataset_version: 'fixture' } })] }));
+  check('markdown export includes spatial precision meaning and measured radius', spatialArtifacts.markdown.includes('- spatial precision:') && spatialArtifacts.markdown.includes('source-stated uncertainty radius 25 km'));
 }
 
 console.log('\nreal-data smoke: committed fallback incident cache');

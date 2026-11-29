@@ -434,6 +434,9 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
             <p>
               Rendering {renderStatus.renderedTotal.toLocaleString()} adaptive objects in enabled layers; {renderStatus.omittedTotal.toLocaleString()} source records are omitted by adaptive culling in those layers. Omission is render-only: every record remains in filtering, playback, inspection, permalink, and export state. {renderStatus.batchingLabel}.
             </p>
+            <p className="text-amber-100/44">
+              incidentUncertainty counts uncertainty rings/reticles only, not incident records: culled uncertainty geometry never removes the clickable central incident point or its exact coordinate/precision inspection.
+            </p>
             <details className="rounded-sm border border-white/8 bg-white/[0.025] px-2 py-1.5">
               <summary className="cursor-pointer font-mono text-[9px] uppercase tracking-[0.14em] text-white/38 hover:text-white/62">Exact per-layer adaptive counts</summary>
               <div className="mt-2 space-y-1 font-mono text-[9px] leading-relaxed text-white/42">
