@@ -552,3 +552,37 @@ body {
   outline: 2px solid rgba(226, 183, 94, 0.78);
   outline-offset: 2px;
 }
+
+/* Deterministic H3 incident-cluster exact-count glyphs. They are HTML count badges
+   attached one-to-one to rendered cluster meshes; reduced-effects and reduced-motion
+   rules suppress their optional pulse. */
+.godseye-cluster-count {
+  position: relative;
+  min-width: 1.65rem;
+  height: 1.25rem;
+  padding: 0 0.38rem;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgba(255, 211, 94, 0.52);
+  border-radius: 999px;
+  background: rgba(2, 8, 13, 0.82);
+  color: #fff3c4;
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.15rem;
+  letter-spacing: 0.02em;
+  text-align: center;
+  text-shadow: 0 0 8px rgba(255, 211, 94, 0.45);
+  box-shadow: 0 0 14px rgba(255, 211, 94, 0.18);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.godseye-cluster-count--critical { border-color: rgba(255, 84, 84, 0.72); color: #ffd3d3; box-shadow: 0 0 16px rgba(255, 84, 84, 0.3); }
+.godseye-cluster-count--high { border-color: rgba(255, 149, 66, 0.66); color: #ffe0bd; }
+.godseye-cluster-count--medium { border-color: rgba(255, 211, 94, 0.56); }
+.godseye-cluster-count--low { border-color: rgba(141, 216, 255, 0.42); color: #dff4ff; }
+.godseye-cluster-count--selected { outline: 1px solid rgba(255,255,255,0.8); box-shadow: 0 0 22px rgba(255,255,255,0.24); }
+.godseye-cluster-count:hover, .godseye-cluster-count:focus-visible { filter: brightness(1.22); }
+@media (prefers-reduced-motion: reduce) {
+  .godseye-cluster-count { transition: none !important; }
+}

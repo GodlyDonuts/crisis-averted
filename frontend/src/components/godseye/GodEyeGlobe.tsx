@@ -88,7 +88,22 @@ import {
   type BatchedParticleEntry,
   type GodEyeRenderStatus,
   type RenderQualityTier,
+  type RenderedCountAccount,
 } from "@/lib/globeRendering";
+import {
+  INCIDENT_CLUSTER_RAW_EVENT_THRESHOLD,
+  buildIncidentClusterModel,
+  clusteredRepresentationCount,
+  clusterGlyphCount,
+  incidentClusterExpansionTarget,
+  incidentClusterRadius,
+  incidentGlyphFrameForAltitude,
+  incidentHasH3AssignableCoordinates,
+  representedIncidentCount,
+  type IncidentCluster,
+  type IncidentGlyphFrame,
+  type IncidentRenderGlyph,
+} from "@/lib/incidentClustering";
 
 export type GodEyeVisualMode = "cinematic" | "satellite";
 
@@ -158,6 +173,8 @@ interface GodEyeGlobeProps {
   selectedVessel?: OsintVessel | null;
   onRenderStatus?: (status: GodEyeRenderStatus) => void;
   onEventSelect: (event: ConflictEvent) => void;
+  /** Opens the exact member inspection list when a finest-resolution H3 cluster cannot subdivide further. */
+  onIncidentClusterInspect: (cluster: IncidentCluster) => void;
   onAircraftSelect: (aircraft: MilitaryAircraft) => void;
   onCivilAircraftSelect: (aircraft: OsintAircraft) => void;
   onVesselSelect: (vessel: OsintVessel) => void;
@@ -220,6 +237,7 @@ interface ReliefWebLocationMarker {
 
 type GlobePointObject =
   | (ConflictEvent & { objectKind: "event" })
+  | (IncidentCluster & { objectKind: "incidentCluster" })
   | (MilitaryAircraft & { objectKind: "aircraft" })
   | (OsintAircraft & { objectKind: "civilAircraft" })
   | (OsintVessel & { objectKind: "vessel" })
@@ -229,6 +247,10 @@ type GlobePointObject =
   | (InternetOutageMarker & { objectKind: "internetOutage" })
   | (GdeltNewsLocationMarker & { objectKind: "gdeltNews" })
   | (ReliefWebLocationMarker & { objectKind: "reliefweb" });
+
+type GlobeHtmlObject =
+  | { htmlKind: "alert"; event: ConflictEvent }
+  | { htmlKind: "cluster"; cluster: IncidentCluster };
 
 interface SignalArc {
   id: string;
@@ -785,6 +807,7 @@ function globeObjectAltitude(point: GlobePointObject): number {
   if (point.objectKind === "gdeltNews") return 0.013;
   if (point.objectKind === "reliefweb") return 0.015;
   if (point.objectKind === "natural") return 0.014;
+  if (point.objectKind === "incidentCluster") return GLOBE_RADIUS_ALTITUDE + 0.008 + (point.maxIntensity * 0.005);
   return GLOBE_RADIUS_ALTITUDE + (point.intensity * 0.006);
 }
 
@@ -843,6 +866,65 @@ function gpsInterferenceTooltip(cell: GpsInterferenceCell, nowMs = Number.NaN): 
   return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:#CC79A7">GPS/GNSS INTERFERENCE H3 CELL</div><div class="godseye-tooltip__title">${Math.round(cell.affectedShare * 100)}% affected aircraft</div><div class="godseye-tooltip__meta">H3 cell ${escapeHtml(cell.hex)} · ${cell.badAircraft} bad / ${cell.goodAircraft} good / ${cell.aircraftCount} total aircraft reports · gpsjam.org</div>${freshnessTooltipHtml(assessment, "daily interference-grid date")}<div class="godseye-tooltip__meta">${escapeHtml(resolution)}; native H3 cell boundary is aviation-derived aggregate measurement evidence, not a point incident, exact jammer location, or minute-level interference proof.</div></div>`;
 }
 
+function clusterCountText(count: number): string {
+  return count.toLocaleString("en-US");
+}
+
+function incidentClusterTooltip(cluster: IncidentCluster, playbackActive: boolean): string {
+  const severity = SEVERITY_META[cluster.maxSeverity];
+  const severityLine = (["critical", "high", "medium", "low"] as const)
+    .map((key) => `${key} ${clusterCountText(cluster.severityCounts[key])}`)
+    .join(" · ");
+  const categoryLine = cluster.categoryComposition.slice(0, 4)
+    .map((entry) => `${normalizeCategory(entry.category)} ${clusterCountText(entry.count)}`)
+    .join(" · ");
+  const remainingCategories = cluster.categoryComposition.slice(4).reduce((sum, entry) => sum + entry.count, 0);
+  const precisionLine = cluster.precisionComposition.slice(0, 5)
+    .map((entry) => `${entry.precisionClass} ${clusterCountText(entry.count)}`)
+    .join(" · ");
+  const timeLine = cluster.earliestOccurredAt !== null && cluster.latestOccurredAt !== null
+    ? `${formatUtcExact(cluster.earliestOccurredAt)} → ${formatUtcExact(cluster.latestOccurredAt)}`
+    : "time unavailable";
+  const expansion = incidentClusterExpansionTarget(cluster.resolution);
+  const clickLine = expansion
+    ? `click zooms predictably to H3 r${expansion.resolution} (one native hierarchy step)`
+    : "click opens the exact member inspection list; H3 r5 is the finest implemented expansion";
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${severity.color}">INCIDENT CLUSTER · EXACT COUNT · H3 R${cluster.resolution}</div><div class="godseye-tooltip__title">${clusterCountText(cluster.count)} aggregated incident${cluster.count === 1 ? "" : "s"}</div><div class="godseye-tooltip__meta">${playbackActive ? "Playback-frame filtered population" : "Filtered incident population"} · aggregation only, never deletion or sampling. Export scope semantics are unchanged. Critical incidents are exempt from absorption and render individually${cluster.exemptCriticalCount > 0 ? ` (${clusterCountText(cluster.exemptCriticalCount)} in this H3 cell)` : ""}.</div><div class="godseye-tooltip__meta">${escapeHtml(severityLine)}</div><div class="godseye-tooltip__meta">${escapeHtml(categoryLine)}${remainingCategories > 0 ? ` · other categories ${clusterCountText(remainingCategories)}` : ""}</div><div class="godseye-tooltip__meta">${escapeHtml(timeLine)}</div><div class="godseye-tooltip__meta">spatial precision distribution: ${escapeHtml(precisionLine)} · ${clusterCountText(cluster.spatiallyUncertainCount)} uncertainty/reference-treated · ${clusterCountText(cluster.unknownSpatialCount)} unknown · ${clusterCountText(cluster.temporalUncertaintyCount)} uncertain time</div><div class="godseye-tooltip__meta">verified ${clusterCountText(cluster.verifiedCount)} · unverified ${clusterCountText(cluster.unverifiedCount)} · corroborated ${clusterCountText(cluster.corroboratedCount)} · contested ${clusterCountText(cluster.contestedCount)}</div><div class="godseye-tooltip__meta">cell ${escapeHtml(cluster.cell)}${cluster.parentCell ? ` · parent ${escapeHtml(cluster.parentCell)}` : " · root resolution"} · nominal H3 edge ${cluster.nominalEdgeKm.toFixed(1)} km</div><div class="godseye-tooltip__meta">Weighted spherical centroid of stored member coordinates ${cluster.lat.toFixed(5)}, ${cluster.lng.toFixed(5)} — an aggregation anchor, never an incident origin, footprint, or uncertainty boundary.</div><div class="godseye-tooltip__meta">${escapeHtml(clickLine)}</div></div>`;
+}
+
+function incidentRenderAccount(frame: IncidentGlyphFrame, selection: AdaptiveViewportSelection<IncidentRenderGlyph>): RenderedCountAccount {
+  const selected = selection.selected;
+  const clusteredRendered = clusteredRepresentationCount(selected);
+  const sourceRendered = representedIncidentCount(selected);
+  const glyphRendered = selected.length;
+  return {
+    total: frame.inputEventCount,
+    rendered: sourceRendered,
+    omitted: Math.max(0, frame.inputEventCount - sourceRendered - frame.unassignableEventCount),
+    integrityDropped: frame.unassignableEventCount,
+    viewportCandidates: frame.clusteringActive ? undefined : selection.viewportCandidates,
+    outsideViewport: frame.clusteringActive ? undefined : selection.outsideViewport,
+    forcedIncluded: selection.forcedIncluded,
+    cap: selection.cap,
+    aggregationMode: frame.clusteringActive ? "h3-hierarchical" : "raw-incidents",
+    aggregationResolution: frame.resolution,
+    glyphTotal: frame.glyphs.length,
+    glyphRendered,
+    glyphOmitted: Math.max(0, frame.glyphs.length - glyphRendered),
+    viewportGlyphCandidates: selection.viewportCandidates,
+    outsideViewportGlyphs: selection.outsideViewport,
+    clusterGlyphTotal: frame.clusterGlyphCount,
+    clusterGlyphRendered: clusterGlyphCount(selected),
+    singletonGlyphTotal: frame.singletonGlyphCount,
+    singletonGlyphRendered: glyphRendered - clusterGlyphCount(selected),
+    clusteredEventsTotal: frame.clusteredEventCount,
+    clusteredEventsRendered: clusteredRendered,
+    clusteredEventsOmitted: Math.max(0, frame.clusteredEventCount - clusteredRendered),
+    unassignableEvents: frame.unassignableEventCount,
+    rawPointThreshold: INCIDENT_CLUSTER_RAW_EVENT_THRESHOLD,
+  };
+}
+
 function buildOrbitPosition(radius: number, angle: number, inclination: number): Vector3 {
   return new Vector3(
     radius * Math.cos(angle),
@@ -881,6 +963,7 @@ export default function GodEyeGlobe({
   selectedVessel = null,
   onRenderStatus,
   onEventSelect,
+  onIncidentClusterInspect,
   onAircraftSelect,
   onCivilAircraftSelect,
   onVesselSelect,
@@ -977,22 +1060,38 @@ export default function GodEyeGlobe({
 
   const detailLevel = detailLevelForAltitude(viewFocus.altitude);
   const renderProfile = useMemo(() => globeRenderQualityProfile(qualityTier, detailLevel), [qualityTier, detailLevel]);
-  // Incident rows are copied into the resident WASM store only when the immutable snapshot/filter
-  // array identity changes. Camera movement reuses that store; malformed/trapped WASM contracts
-  // fall through to the canonical JavaScript scanner below without changing selection semantics.
-  const wasmIncidentPriorityOrder = useMemo(
-    () => wasmCore?.prepareIncidentEvents(events) ?? null,
-    [wasmCore, events],
+  // H3 aggregation is computed over the complete filtered/playback population before any
+  // viewport or frame-budget culling. Camera panning therefore cannot change membership, and
+  // cluster counts remain export/filter truthful. The resident WASM index is still used where
+  // it is semantically valid: the one-to-one raw-point regime. In clustered mode the adaptive
+  // candidates are already aggregated glyphs, so raw-incident WASM pages cannot represent them;
+  // glyph selection remains deterministic and bounded instead of truncating aggregation input.
+  const incidentClusterModel = useMemo(() => buildIncidentClusterModel(events), [events]);
+  const incidentGlyphFrame = useMemo(
+    () => incidentGlyphFrameForAltitude(incidentClusterModel, viewFocus.altitude),
+    [incidentClusterModel, viewFocus.altitude],
   );
-  const incidentSelection = useMemo(() => {
-    const preserve = selectedEvent ? [selectedEvent] : [];
+  const incidentClusteringActive = incidentGlyphFrame.clusteringActive;
+  const selectedPopulationEvent = useMemo(() => {
+    if (!selectedEvent) return null;
+    return events.find((event) => event.id === selectedEvent.id) ?? null;
+  }, [events, selectedEvent]);
+  const spatiallyRenderableEvents = useMemo(() => events.filter(incidentHasH3AssignableCoordinates), [events]);
+  const selectedIncidentGlyph = useMemo(() => {
+    if (!selectedPopulationEvent) return null;
+    const matches = incidentGlyphFrame.glyphsByEventId.get(selectedPopulationEvent.id) ?? [];
+    return matches.find((glyph) => glyph.glyphKind === "event" ? glyph.event === selectedPopulationEvent : glyph.cluster.members.includes(selectedPopulationEvent)) ?? matches[0] ?? null;
+  }, [incidentGlyphFrame, selectedPopulationEvent]);
+  const wasmIncidentPriorityOrder = useMemo(
+    () => incidentClusteringActive ? null : wasmCore?.prepareIncidentEvents(spatiallyRenderableEvents) ?? null,
+    [wasmCore, spatiallyRenderableEvents, incidentClusteringActive],
+  );
+  const rawIncidentSelection = useMemo((): AdaptiveViewportSelection<ConflictEvent> | null => {
+    if (incidentClusteringActive) return null;
+    const preserve = selectedPopulationEvent && incidentHasH3AssignableCoordinates(selectedPopulationEvent) ? [selectedPopulationEvent] : [];
     const cap = renderProfile.caps.incidents;
-    if (wasmCore && wasmIncidentPriorityOrder && wasmCore.incidentStoreMatches(events)) {
-      // Forced preserved rows never consume regular cap slots in the canonical algorithm. Ask
-      // WASM for at most one extra priority candidate per preserved row, then discard the forced
-      // indices during composition; this keeps even a top-priority selected incident from
-      // starving the regular page while preserving exact ordering and accounting.
-      const queryCap = Math.min(events.length, Math.max(0, Math.floor(cap)) + preserve.length);
+    if (wasmCore && wasmIncidentPriorityOrder && wasmCore.incidentStoreMatches(spatiallyRenderableEvents)) {
+      const queryCap = Math.min(spatiallyRenderableEvents.length, Math.max(0, Math.floor(cap)) + preserve.length);
       const page = wasmCore.queryIncidentViewport({
         focusLat: viewFocus.lat,
         focusLng: viewFocus.lng,
@@ -1000,20 +1099,49 @@ export default function GodEyeGlobe({
         cap: queryCap,
       });
       const accelerated = page
-        ? selectAdaptiveEventsFromSpatialPage(events, wasmIncidentPriorityOrder, page, { cap, preserve })
+        ? selectAdaptiveEventsFromSpatialPage(spatiallyRenderableEvents, wasmIncidentPriorityOrder, page, { cap, preserve })
         : null;
       if (accelerated) return accelerated;
     }
     return selectAdaptiveEvents(
-      events,
+      spatiallyRenderableEvents,
       viewFocus.lat,
       viewFocus.lng,
       detailLevel,
       cap,
       preserve,
     );
-  }, [events, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.incidents, selectedEvent, wasmCore, wasmIncidentPriorityOrder]);
-  const interactiveEvents = incidentSelection.selected;
+  }, [incidentClusteringActive, spatiallyRenderableEvents, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.incidents, selectedPopulationEvent, wasmCore, wasmIncidentPriorityOrder]);
+  const eventGlyphByRecord = useMemo(() => {
+    const map = new Map<ConflictEvent, IncidentRenderGlyph>();
+    for (const glyph of incidentGlyphFrame.glyphs) if (glyph.glyphKind === "event") map.set(glyph.event, glyph);
+    return map;
+  }, [incidentGlyphFrame]);
+  const incidentGlyphSelection = useMemo((): AdaptiveViewportSelection<IncidentRenderGlyph> => {
+    if (incidentClusteringActive) {
+      return selectViewportAdaptiveItems(incidentGlyphFrame.glyphs, {
+        focusLat: viewFocus.lat,
+        focusLng: viewFocus.lng,
+        detailLevel,
+        cap: renderProfile.caps.incidents,
+        preserve: selectedIncidentGlyph ? [selectedIncidentGlyph] : [],
+        keyOf: (glyph) => glyph.key,
+      });
+    }
+    const raw = rawIncidentSelection;
+    if (!raw) {
+      return {
+        selected: [], total: 0, rendered: 0, sourceRendered: 0, omitted: 0,
+        viewportCandidates: 0, outsideViewport: 0, forcedIncluded: 0, cap: renderProfile.caps.incidents,
+      };
+    }
+    const selected = raw.selected.map((event) => eventGlyphByRecord.get(event)).filter((glyph): glyph is IncidentRenderGlyph => Boolean(glyph));
+    return { ...raw, selected };
+  }, [incidentClusteringActive, incidentGlyphFrame, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.incidents, selectedIncidentGlyph, rawIncidentSelection, eventGlyphByRecord]);
+  const interactiveIncidentGlyphs = incidentGlyphSelection.selected;
+  const interactiveEvents = useMemo(() => interactiveIncidentGlyphs.flatMap((glyph) => glyph.glyphKind === "event" ? [glyph.event] : []), [interactiveIncidentGlyphs]);
+  const renderedIncidentClusters = useMemo(() => interactiveIncidentGlyphs.flatMap((glyph) => glyph.glyphKind === "cluster" ? [glyph.cluster] : []), [interactiveIncidentGlyphs]);
+  const incidentRenderLedger = useMemo(() => incidentRenderAccount(incidentGlyphFrame, incidentGlyphSelection), [incidentGlyphFrame, incidentGlyphSelection]);
 
   // Spatial-uncertainty geometry is independently budgeted; central incident points stay clickable even when their rings/reticles are culled. The exact count
   // is disclosed in the adaptive render ledger rather than hidden as a styling limitation.
@@ -1056,18 +1184,23 @@ export default function GodEyeGlobe({
   ), [incidentUncertaintySelection]);
 
 
+  const clusteredIncidentMemberIds = useMemo(() => new Set(incidentGlyphFrame.clusters.flatMap((cluster) => cluster.memberIds)), [incidentGlyphFrame]);
   const alertCandidates = useMemo(() => {
-    return [...events]
+    return [...spatiallyRenderableEvents]
+      // Cluster members are represented once by their exact-count glyph. Critical/high
+      // singleton events retain alert treatment; selected clustered events remain visible
+      // through force-inclusion of their containing cluster rather than a second raw marker.
+      .filter((event) => !clusteredIncidentMemberIds.has(event.id))
       .filter((event) => event.severity === "critical" || event.severity === "high")
       .sort((a, b) => (b.intensity - a.intensity) || (b.occurredAt - a.occurredAt) || a.id.localeCompare(b.id));
-  }, [events]);
+  }, [spatiallyRenderableEvents, clusteredIncidentMemberIds]);
   const alertEvents = useMemo(() => alertCandidates.slice(0, renderProfile.caps.htmlAlertMarkers), [alertCandidates, renderProfile.caps.htmlAlertMarkers]);
   // The exact array handed to the HTML-elements layer, so omission accounting counts what renders.
   const htmlAlertEvents = useMemo(() => (
-    selectedEvent && !alertEvents.some((event) => event.id === selectedEvent.id)
-      ? [...alertEvents, selectedEvent]
+    selectedPopulationEvent && incidentHasH3AssignableCoordinates(selectedPopulationEvent) && !alertEvents.some((event) => event.id === selectedPopulationEvent.id) && !clusteredIncidentMemberIds.has(selectedPopulationEvent.id)
+      ? [...alertEvents, selectedPopulationEvent]
       : alertEvents
-  ), [alertEvents, selectedEvent]);
+  ), [alertEvents, selectedPopulationEvent, clusteredIncidentMemberIds]);
 
   // TLE parsing is exact per catalog entry, so satrecs are memoized per snapshot and only the
   // (much cheaper) propagation step repeats on each cadence tick.
@@ -1672,14 +1805,15 @@ export default function GodEyeGlobe({
   // Shared transition/tooltip/click callbacks keep per-layer effects narrow and preserve point identity.
   const transitionMs = useCallback((duration: number) => reducedMotion ? 0 : duration, [reducedMotion]);
   const pointColor = useCallback((event: ConflictEvent) => SEVERITY_META[event.severity].color, []);
-  const ringBeaconCandidates = useMemo(() => events
+  const ringBeaconCandidates = useMemo(() => spatiallyRenderableEvents
+    .filter((event) => !clusteredIncidentMemberIds.has(event.id))
     .filter((event) => event.severity === "critical" || event.severity === "high" || event.intensity > 0.62)
     .sort((a, b) => (b.intensity - a.intensity) || (b.occurredAt - a.occurredAt) || a.id.localeCompare(b.id)),
-  [events]);
+  [spatiallyRenderableEvents, clusteredIncidentMemberIds]);
   const ringBeaconEvents = useMemo(() => {
     const capped = ringBeaconCandidates.slice(0, renderProfile.caps.ringBeacons);
-    return selectedEvent && !capped.some((event) => event.id === selectedEvent.id) ? [...capped, selectedEvent] : capped;
-  }, [ringBeaconCandidates, renderProfile.caps.ringBeacons, selectedEvent]);
+    return selectedPopulationEvent && incidentHasH3AssignableCoordinates(selectedPopulationEvent) && !clusteredIncidentMemberIds.has(selectedPopulationEvent.id) && !capped.some((event) => event.id === selectedPopulationEvent.id) ? [...capped, selectedPopulationEvent] : capped;
+  }, [ringBeaconCandidates, renderProfile.caps.ringBeacons, selectedPopulationEvent, clusteredIncidentMemberIds]);
   const globeObjectTooltip = useCallback((point: GlobePointObject): string => {
         if ((point as GlobePointObject).objectKind === "aircraft") {
           const aircraft = point as MilitaryAircraft;
@@ -1727,6 +1861,9 @@ export default function GodEyeGlobe({
         if ((point as GlobePointObject).objectKind === "reliefweb") {
           return reliefwebTooltip(point as ReliefWebLocationMarker, freshnessNowMs);
         }
+        if ((point as GlobePointObject).objectKind === "incidentCluster") {
+          return incidentClusterTooltip(point as IncidentCluster, Boolean(playbackFrame));
+        }
         const conflictEvent = point as ConflictEvent;
         const severity = SEVERITY_META[conflictEvent.severity];
         const corroboration = conflictEvent.incident && conflictEvent.incident.memberCount > 1
@@ -1753,15 +1890,25 @@ export default function GodEyeGlobe({
   // Selection callbacks receive the original source records, never the render-tagged copies:
   // parents store selections in workspace state, where a tagged copy would defeat viewport
   // preservation matching and leak rendering artifacts into inspection, permalink, and export flows.
+  const handleIncidentClusterActivate = useCallback((cluster: IncidentCluster) => {
+    const expansion = incidentClusterExpansionTarget(cluster.resolution);
+    if (expansion && globeRef.current) {
+      globeRef.current.pointOfView({ lat: cluster.lat, lng: cluster.lng, altitude: expansion.altitude }, transitionMs(860));
+      return;
+    }
+    onIncidentClusterInspect(cluster);
+  }, [onIncidentClusterInspect, transitionMs]);
+
   const handlePointObjectClick = useCallback((clicked: object) => {
         const kind = (clicked as GlobePointObject).objectKind;
         const source = untagGlobeObject(clicked);
         if (kind === "event") onEventSelect(source as ConflictEvent);
+        if (kind === "incidentCluster") handleIncidentClusterActivate(source as IncidentCluster);
         if (kind === "aircraft") onAircraftSelect(source as MilitaryAircraft);
         if (kind === "civilAircraft") onCivilAircraftSelect(source as OsintAircraft);
         if (kind === "vessel") onVesselSelect(source as OsintVessel);
         if (kind === "reliefweb") onReliefWebSelect((source as ReliefWebLocationMarker).records[0]);
-      }, [onAircraftSelect, onCivilAircraftSelect, onEventSelect, onReliefWebSelect, onVesselSelect]);
+      }, [handleIncidentClusterActivate, onAircraftSelect, onCivilAircraftSelect, onEventSelect, onReliefWebSelect, onVesselSelect]);
 
   // Density heatmap updates independently of markers, paths, and transport layers.
   useEffect(() => {
@@ -2034,7 +2181,7 @@ export default function GodEyeGlobe({
 
     globe
       .pointsData([
-        ...interactiveEvents.map((event) => tagGlobeObject(event, "event")),
+        ...interactiveIncidentGlyphs.map((glyph) => glyph.glyphKind === "cluster" ? tagGlobeObject(glyph.cluster, "incidentCluster") : tagGlobeObject(glyph.event, "event")),
         ...(layers.orbitalAssets ? launchSelection.selected.map((launch) => tagGlobeObject(launch, "launch")) : []),
         ...(layers.environmental ? naturalSelection.selected.map((event) => tagGlobeObject(event, "natural")) : []),
         ...(layers.internetOutages ? internetOutageSelection.selected.map((marker) => tagGlobeObject(marker, "internetOutage")) : []),
@@ -2074,16 +2221,17 @@ export default function GodEyeGlobe({
           const assessment = classifyTimestamp({ timestamp: object.occurredAt, nowMs: freshnessNowMs, policy: naturalEventFreshnessPolicy(object.id), timeLabel: "event time" });
           return colorWithFreshness(naturalEventColor(object), assessment.state, 0.95, environmentalRetention);
         }
+        if (object.objectKind === "incidentCluster") return SEVERITY_META[object.maxSeverity].color;
         return pointColor(object as ConflictEvent);
       })
-      .pointRadius((point) => (point as GlobePointObject).objectKind === "launch" ? 0.074 : (point as GlobePointObject).objectKind === "internetOutage" ? ((point as InternetOutageMarker).entityType === "country" ? 0.066 : 0.047) : (point as GlobePointObject).objectKind === "gdeltNews" ? Math.min(0.074, 0.032 + Math.log1p((point as GdeltNewsLocationMarker).articles.length) * 0.014) : (point as GlobePointObject).objectKind === "reliefweb" ? Math.min(0.082, 0.038 + Math.log1p((point as ReliefWebLocationMarker).records.length) * 0.016) : (point as GlobePointObject).objectKind === "natural" ? 0.062 : incidentPointRadius(point as ConflictEvent))
+      .pointRadius((point) => (point as GlobePointObject).objectKind === "incidentCluster" ? incidentClusterRadius((point as IncidentCluster).count) : (point as GlobePointObject).objectKind === "launch" ? 0.074 : (point as GlobePointObject).objectKind === "internetOutage" ? ((point as InternetOutageMarker).entityType === "country" ? 0.066 : 0.047) : (point as GlobePointObject).objectKind === "gdeltNews" ? Math.min(0.074, 0.032 + Math.log1p((point as GdeltNewsLocationMarker).articles.length) * 0.014) : (point as GlobePointObject).objectKind === "reliefweb" ? Math.min(0.082, 0.038 + Math.log1p((point as ReliefWebLocationMarker).records.length) * 0.016) : (point as GlobePointObject).objectKind === "natural" ? 0.062 : incidentPointRadius(point as ConflictEvent))
       .pointResolution(renderProfile.pointResolution)
       .pointsMerge(false)
       .pointsTransitionDuration(transitionMs(320))
       .pointLabel((point) => globeObjectTooltip(point as GlobePointObject))
       .onPointClick(handlePointObjectClick);
 
-  }, [interactiveEvents, layers.orbitalAssets, layers.environmental, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, launchSelection, naturalSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, selectedEvent, playbackFrame, detailLevel, renderProfile.pointResolution, transitionMs, pointColor, globeObjectTooltip, handlePointObjectClick, visualMode, freshnessNowMs, orbitalRetention, internetOutageRetention, gdeltRetention, reliefwebRetention, environmentalRetention]);
+  }, [interactiveIncidentGlyphs, layers.orbitalAssets, layers.environmental, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, launchSelection, naturalSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, selectedEvent, playbackFrame, detailLevel, renderProfile.pointResolution, transitionMs, pointColor, globeObjectTooltip, handlePointObjectClick, visualMode, freshnessNowMs, orbitalRetention, internetOutageRetention, gdeltRetention, reliefwebRetention, environmentalRetention]);
 
   // Particle groups are memoized per source selection: globe.gl digests the particles layer by
   // group-object identity, so the transport groups below survive every orbital propagation tick
@@ -2182,14 +2330,35 @@ export default function GodEyeGlobe({
     const globe = globeRef.current;
     if (!globe) return;
 
-    if (layers.beacons) {
+    const htmlObjects: GlobeHtmlObject[] = [
+      ...(layers.beacons ? htmlAlertEvents.map((event) => ({ htmlKind: "alert" as const, event })) : []),
+      // Exact count labels are attached only to actually rendered cluster glyphs; culled or
+      // non-cluster singleton incidents never acquire a supplementary count.
+      ...renderedIncidentClusters.map((cluster) => ({ htmlKind: "cluster" as const, cluster })),
+    ];
+    if (htmlObjects.length > 0) {
       globe
-        .htmlElementsData(htmlAlertEvents)
-        .htmlLat("lat")
-        .htmlLng("lng")
-        .htmlAltitude(0.026)
-        .htmlElement((event) => {
-          const conflictEvent = event as ConflictEvent;
+        .htmlElementsData(htmlObjects)
+        .htmlLat((entry) => (entry as GlobeHtmlObject).htmlKind === "cluster" ? (entry as { cluster: IncidentCluster }).cluster.lat : (entry as { event: ConflictEvent }).event.lat)
+        .htmlLng((entry) => (entry as GlobeHtmlObject).htmlKind === "cluster" ? (entry as { cluster: IncidentCluster }).cluster.lng : (entry as { event: ConflictEvent }).event.lng)
+        .htmlAltitude((entry) => (entry as GlobeHtmlObject).htmlKind === "cluster" ? 0.038 : 0.026)
+        .htmlElement((entry) => {
+          const object = entry as GlobeHtmlObject;
+          if (object.htmlKind === "cluster") {
+            const cluster = object.cluster;
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = `godseye-cluster-count godseye-cluster-count--${cluster.maxSeverity}${selectedPopulationEvent && cluster.memberIds.includes(selectedPopulationEvent.id) ? " godseye-cluster-count--selected" : ""}`;
+            button.textContent = cluster.count.toLocaleString("en-US");
+            button.setAttribute("aria-label", `incident cluster exact count ${cluster.count}. Click to ${cluster.resolution < 5 ? "zoom one H3 resolution finer" : "inspect all members"}.`);
+            button.title = incidentClusterTooltip(cluster, Boolean(playbackFrame)).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+            button.addEventListener("click", (domEvent) => {
+              domEvent.stopPropagation();
+              handleIncidentClusterActivate(cluster);
+            });
+            return button;
+          }
+          const conflictEvent = object.event;
           const button = document.createElement("button");
           button.type = "button";
           button.className = `godseye-alert-marker godseye-alert-marker--${conflictEvent.severity}${selectedEvent?.id === conflictEvent.id ? " godseye-alert-marker--selected" : ""}`;
@@ -2210,7 +2379,7 @@ export default function GodEyeGlobe({
     } else {
       globe.htmlElementsData([]);
     }
-  }, [layers.beacons, htmlAlertEvents, selectedEvent, transitionMs, onEventSelect, visualMode]);
+  }, [layers.beacons, htmlAlertEvents, renderedIncidentClusters, selectedPopulationEvent, playbackFrame, selectedEvent, transitionMs, onEventSelect, handleIncidentClusterActivate, visualMode]);
 
   // Publish exact adaptive-render accounting outside React playback state; rendering caps never alter export/filter state.
   useEffect(() => {
@@ -2218,7 +2387,7 @@ export default function GodEyeGlobe({
     // Accounts describe the adaptive pipeline per layer; the layer-enabled flag separates
     // operator toggles from adaptive culling so summaries never claim off-screen objects.
     const accounts = {
-      incidents: accountWithLayerEnabled(accountFromSelection(incidentSelection), true),
+      incidents: accountWithLayerEnabled(incidentRenderLedger, true),
       incidentUncertainty: accountWithLayerEnabled(incidentUncertaintySelection.account, true),
       militaryAircraft: accountWithLayerEnabled(transportRenderAccount(militarySelection, militaryAircraft.length, militaryTransport.entries), layers.aircraft),
       civilAircraft: accountWithLayerEnabled(transportRenderAccount(civilAircraftSelection, aircraft.length, civilTransport.entries), layers.civilAviation),
@@ -2252,11 +2421,11 @@ export default function GodEyeGlobe({
       frameP80Ms: frame?.p80Ms ?? null,
       frameWindows: frame?.windowsCompleted ?? frameWindowsCompleted,
       adaptationLabel: reducedEffects ? "reduced effects operator override" : runtimeQualityTier !== deviceQualityTier ? "frame-budget adapted" : `${qualityTier} adaptive detail`,
-      batchingLabel: "transport contacts and orbital assets batched as GPU point sprites; incident cylinders remain individually inspectable",
+      batchingLabel: "transport contacts and orbital assets batched as GPU point sprites; dense incidents use deterministic H3 count glyphs before adaptive culling",
       accounts,
       ...totals,
     });
-  }, [onRenderStatus, incidentSelection, incidentUncertaintySelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
+  }, [onRenderStatus, incidentRenderLedger, incidentUncertaintySelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
 
   // Deterministic quality application: high-DPI budget, bloom, texture filtering, and satellite tile ceilings.
   useEffect(() => {

@@ -1,11 +1,13 @@
 "use client";
 
+import { useMemo } from "react";
 import type { ConflictEvent, ConflictTheater, MilitaryAircraft } from "@/types/conflict";
 import { formatRelativeTime, naturalEventColor, SEVERITY_META } from "@/lib/conflictData";
 import { classifyTimestamp, classifyTransportRecords, DOMAIN_FRESHNESS_POLICIES, formatAgeCompact, freshnessVisualTreatment, naturalEventFreshnessPolicy } from "@/lib/freshness";
 import { classifyIncidentSpatialPrecision, classifyNaturalEventSpatialPrecision } from "@/lib/spatialPrecision";
 import type { OsintNaturalEvent } from "@/types/conflict";
 import { AlertTriangle } from "lucide-react";
+import { buildIncidentClusterModel, incidentGlyphFrameForResolution, type IncidentCluster } from "@/lib/incidentClustering";
 
 interface GlobeFallbackProps {
   events: ConflictEvent[];
@@ -15,6 +17,7 @@ interface GlobeFallbackProps {
   selectedEvent: ConflictEvent | null;
   nowMs?: number | null;
   onEventSelect: (event: ConflictEvent) => void;
+  onIncidentClusterInspect: (cluster: IncidentCluster) => void;
 }
 
 function projectX(lng: number) {
@@ -25,8 +28,12 @@ function projectY(lat: number) {
   return ((90 - lat) / 180) * 100;
 }
 
-export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, nowMs = null, onEventSelect }: GlobeFallbackProps) {
-  const plottedEvents = events.slice(0, 140);
+export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, nowMs = null, onEventSelect, onIncidentClusterInspect }: GlobeFallbackProps) {
+  const incidentModel = useMemo(() => buildIncidentClusterModel(events), [events]);
+  const incidentFrame = useMemo(() => incidentGlyphFrameForResolution(incidentModel, 2), [incidentModel]);
+  const fallbackGlyphCap = 140;
+  const plottedGlyphs = incidentFrame.glyphs.slice(0, fallbackGlyphCap);
+  const omittedGlyphCount = Math.max(0, incidentFrame.glyphs.length - plottedGlyphs.length);
   const transport = classifyTransportRecords(
     militaryAircraft,
     (item) => item.lastContact ?? null,
@@ -43,7 +50,7 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
           <div>
             <h1 className="text-sm font-semibold uppercase tracking-[0.18em] text-amber-100">Non-WebGL operations view</h1>
             <p className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-white/42">
-              GPU globe unavailable. Reporting remains accessible through the projected incident lattice. {transport.summary.withheldExpired > 0 ? `${transport.summary.withheldExpired} expired military positions withheld; ` : ""}{transport.summary.stale > 0 ? `${transport.summary.stale} stale last-known positions muted; ` : ""}freshness and spatial-precision semantics preserved
+              GPU globe unavailable. Reporting remains accessible through the projected incident lattice. {transport.summary.withheldExpired > 0 ? `${transport.summary.withheldExpired} expired military positions withheld; ` : ""}{transport.summary.stale > 0 ? `${transport.summary.stale} stale last-known positions muted; ` : ""}freshness and spatial-precision semantics preserved; exact-count H3 r2 aggregation active
             </p>
           </div>
         </div>
@@ -75,7 +82,14 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
               </span>
             );
           })}
-          {plottedEvents.map((event) => {
+          {plottedGlyphs.map((glyph) => {
+            if (glyph.glyphKind === "cluster") {
+              const cluster = glyph.cluster;
+              return (
+                <button key={cluster.key} type="button" onClick={() => onIncidentClusterInspect(cluster)} title={`H3 r2 exact aggregated non-critical count ${cluster.count}; same-cell critical exemptions ${cluster.exemptCriticalCount}. Spatial uncertainty/reference ${cluster.spatiallyUncertainCount}; unknown ${cluster.unknownSpatialCount}. Click for complete member inspection.`} aria-label={`incident cluster exact aggregated non-critical count ${cluster.count}; inspect complete member list`} className="absolute z-20 flex h-6 min-w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border px-1 font-mono text-[9px] font-bold shadow-lg transition-transform hover:scale-110 focus:outline-none focus:ring-2 focus:ring-amber-200" style={{ left: `${projectX(cluster.lng)}%`, top: `${projectY(cluster.lat)}%`, color: SEVERITY_META[cluster.maxSeverity].color, borderColor: SEVERITY_META[cluster.maxSeverity].color, backgroundColor: "rgba(2,8,13,0.86)" }}>{cluster.count}</button>
+              );
+            }
+            const event = glyph.event;
             const selected = selectedEvent?.id === event.id;
             const spatial = classifyIncidentSpatialPrecision(event);
             const uncertaintySize = spatial.precisionClass === "point" ? 0 : spatial.precisionClass === "local-25km" ? 14 : spatial.scaleRank >= 4 ? 28 : spatial.scaleRank === 3 ? 24 : 18;
@@ -98,6 +112,7 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
               </span>
             );
           })}
+          <div className="pointer-events-none absolute bottom-2 left-2 z-30 rounded-sm border border-amber-100/16 bg-black/64 px-2 py-1 font-mono text-[9px] uppercase tracking-[0.1em] text-amber-100/64">{incidentFrame.clusteringActive ? `H3 r2 exact aggregation · ${incidentFrame.clusteredEventCount}/${events.length} non-critical incidents clustered into ${incidentFrame.clusterGlyphCount} glyphs; ${incidentFrame.exemptCriticalEventCount} critical exempt; ${incidentFrame.unassignableEventCount} invalid-coordinate omitted` : `raw incidents · ${events.length} at/below threshold ${incidentModel.rawThreshold}`}{omittedGlyphCount > 0 ? ` · visual cap explicit: ${omittedGlyphCount} glyphs omitted` : " · no glyph omission"}</div>
         </div>
 
         <ol className="godseye-panel grid gap-1 overflow-y-auto px-3 py-2 md:grid-cols-2" aria-label="Priority incident roster">

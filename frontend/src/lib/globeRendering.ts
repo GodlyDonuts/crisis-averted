@@ -777,6 +777,27 @@ export interface RenderedCountAccount {
   /** Rows dropped because source geometry/ephemeris parsing or propagation failed; never silently omitted. */
   integrityDropped?: number;
   /**
+   * Incident-aggregation semantics. `rendered`/`omitted` remain source-record counts. Glyph
+   * fields count the rendered symbols (cluster glyph or singleton incident glyph), so cluster
+   * aggregation is explicitly distinguishable from adaptive render culling.
+   */
+  aggregationMode?: "raw-incidents" | "h3-hierarchical";
+  aggregationResolution?: number | null;
+  glyphTotal?: number;
+  glyphRendered?: number;
+  glyphOmitted?: number;
+  viewportGlyphCandidates?: number;
+  outsideViewportGlyphs?: number;
+  clusterGlyphTotal?: number;
+  clusterGlyphRendered?: number;
+  singletonGlyphTotal?: number;
+  singletonGlyphRendered?: number;
+  clusteredEventsTotal?: number;
+  clusteredEventsRendered?: number;
+  clusteredEventsOmitted?: number;
+  unassignableEvents?: number;
+  rawPointThreshold?: number;
+  /**
    * Operator layer-toggle state at publish time. Accounts always describe the adaptive pipeline
    * (what would render with the layer enabled); summaries and UI use this flag to avoid claiming
    * that objects in a toggled-off layer are on screen.
@@ -905,6 +926,22 @@ function semanticStatusKey(status: GodEyeRenderStatus): string {
         account.staleRetained ?? -1,
         account.unknownTime ?? -1,
         account.integrityDropped ?? -1,
+        account.aggregationMode ?? "",
+        account.aggregationResolution ?? -1,
+        account.glyphTotal ?? -1,
+        account.glyphRendered ?? -1,
+        account.glyphOmitted ?? -1,
+        account.viewportGlyphCandidates ?? -1,
+        account.outsideViewportGlyphs ?? -1,
+        account.clusterGlyphTotal ?? -1,
+        account.clusterGlyphRendered ?? -1,
+        account.singletonGlyphTotal ?? -1,
+        account.singletonGlyphRendered ?? -1,
+        account.clusteredEventsTotal ?? -1,
+        account.clusteredEventsRendered ?? -1,
+        account.clusteredEventsOmitted ?? -1,
+        account.unassignableEvents ?? -1,
+        account.rawPointThreshold ?? -1,
         account.layerEnabled === false ? 0 : 1,
       ];
     }),

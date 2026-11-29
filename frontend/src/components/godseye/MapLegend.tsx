@@ -3,6 +3,7 @@ import { SEVERITY_META } from "@/lib/conflictData";
 import type { LayerFreshnessStatusMap } from "@/lib/snapshotFreshness";
 import type { GlobeRenderStatusStore } from "@/lib/globeRendering";
 import { useGlobeRenderStatus } from "@/hooks/useGlobeRenderStatus";
+import { INCIDENT_CLUSTER_BAND_LABEL, INCIDENT_CLUSTER_RADIUS_BINDING, INCIDENT_CLUSTER_RAW_EVENT_THRESHOLD } from "@/lib/incidentClustering";
 import { INCIDENT_HEATMAP_WEIGHT_BINDING, INCIDENT_RADIUS_BINDING, NON_INCIDENT_SPATIAL_SEMANTICS, SPATIAL_PRECISION_LEGEND_ENTRIES } from "@/lib/spatialPrecision";
 
 function Swatch({ color, shape = "round" }: { color: string; shape?: "round" | "square" | "hex" }) {
@@ -43,6 +44,7 @@ export function MapLegend({
 }) {
   const renderStatus = useGlobeRenderStatus(renderStatusStore);
   const uncertaintyAccount = renderStatus?.accounts.incidentUncertainty ?? null;
+  const incidentAccount = renderStatus?.accounts.incidents ?? null;
   const precisionEntries = precisionOrder.map((key) => SPATIAL_PRECISION_LEGEND_ENTRIES.find((entry) => entry.precisionClass === key)).filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
 
   const legendBody = (
@@ -73,6 +75,28 @@ export function MapLegend({
             Exact intensity input: {INCIDENT_RADIUS_BINDING.intensityFormula}
           </p>
         </div>
+      </section>
+
+      <section className="mt-2 border-t border-white/8 pt-2" aria-label="Deterministic incident aggregation">
+        <p className="font-mono text-[8px] uppercase tracking-[0.18em] text-amber-100/48">Spatial incident clusters — exact counts</p>
+        <div className="mt-1.5 space-y-1 font-mono text-[8px] uppercase leading-snug tracking-[0.055em] text-white/50">
+          <LegendRow text={`H3 membership is camera-independent and filter-before-aggregation; raw points at ${INCIDENT_CLUSTER_RAW_EVENT_THRESHOLD} or fewer incidents. ${INCIDENT_CLUSTER_BAND_LABEL}. Membership never changes on pan at fixed zoom.`}>
+            <span aria-hidden="true" className="inline-flex h-4 min-w-5 items-center justify-center rounded-full border border-amber-200/50 px-1 text-[8px] text-amber-100">42</span>
+          </LegendRow>
+          <LegendRow text={`numeric badge = exact aggregated non-critical filtered incidents, never estimate/sample; cluster color = maximum member severity only; cluster radius ${INCIDENT_CLUSTER_RADIUS_BINDING.formula}; centroid is weighted spherical aggregation anchor, never incident origin/footprint`}>
+            <span aria-hidden="true" className="inline-block h-3 w-3 rounded-full border border-[#E69F00] bg-[#E69F00]/20" />
+          </LegendRow>
+          <LegendRow text="click r1-r4 zooms exactly one H3 resolution finer; click r5 opens the complete uncapped member inspection. Critical incidents are exempt from absorption and remain individually inspectable at every zoom">
+            <span aria-hidden="true" className="font-mono text-[11px] leading-none text-amber-100">⌕</span>
+          </LegendRow>
+        </div>
+        <p className="mt-1 font-mono text-[8px] uppercase leading-relaxed tracking-[0.055em] text-cyan-100/48">
+          {incidentAccount
+            ? incidentAccount.aggregationMode === "h3-hierarchical"
+              ? `incident source ledger ${incidentAccount.rendered}/${incidentAccount.total} represented · ${incidentAccount.omitted} culled · glyphs ${incidentAccount.glyphRendered}/${incidentAccount.glyphTotal} · clustered incidents ${incidentAccount.clusteredEventsRendered}/${incidentAccount.clusteredEventsTotal} · H3 r${incidentAccount.aggregationResolution}`
+              : `incident raw ledger ${incidentAccount.rendered}/${incidentAccount.total} rendered · ${incidentAccount.omitted} culled · raw threshold ${incidentAccount.rawPointThreshold}`
+            : "incident aggregation ledger initializes with the globe; aggregation and adaptive culling are separately counted"}
+        </p>
       </section>
 
       <section className="mt-2 border-t border-white/8 pt-2" aria-label="Spatial precision symbols">

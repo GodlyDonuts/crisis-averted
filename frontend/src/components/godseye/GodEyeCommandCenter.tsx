@@ -22,6 +22,7 @@ import { useGlobeRenderStatusStore } from "@/hooks/useGlobeRenderStatus";
 import { analyzeEscalationSurge } from "@/lib/escalationSurge";
 import { evaluateWatchRules } from "@/lib/watchRules";
 import { measureIncidentTemporalCoverage } from "@/lib/incidentTime";
+import type { IncidentCluster } from "@/lib/incidentClustering";
 import { buildAnalystExportArtifacts, buildShareablePermalink, type AnalystExportArtifacts } from "@/lib/analystExport";
 import { CONVERGENCE_DISCLAIMER } from "@/lib/domainConvergence";
 import { resolveLayerFreshnessStatuses, summarizeLayerFreshness } from "@/lib/snapshotFreshness";
@@ -115,6 +116,7 @@ export default function GodEyeCommandCenter() {
   const [selectedCivilAircraft, setSelectedCivilAircraft] = useState<OsintAircraft | null>(null);
   const [selectedVessel, setSelectedVessel] = useState<OsintVessel | null>(null);
   const [selectedReliefWebRecord, setSelectedReliefWebRecord] = useState<ReliefWebRecord | null>(null);
+  const [inspectedIncidentCluster, setInspectedIncidentCluster] = useState<IncidentCluster | null>(null);
   const [sourcePanelOpen, setSourcePanelOpen] = useState(false);
   const [globeUnavailable, setGlobeUnavailable] = useState(false);
   const [reducedEffects, setReducedEffects] = useState(false);
@@ -727,6 +729,7 @@ export default function GodEyeCommandCenter() {
           selectedEvent={selectedEvent}
           nowMs={freshnessNowMs}
           onEventSelect={handleEventSelect}
+          onIncidentClusterInspect={setInspectedIncidentCluster}
         />
       ) : (
         <GodEyeGlobe
@@ -760,6 +763,7 @@ export default function GodEyeCommandCenter() {
           selectedVessel={selectedVessel}
           onRenderStatus={handleGlobeRenderStatus}
           onEventSelect={handleEventSelect}
+          onIncidentClusterInspect={setInspectedIncidentCluster}
           onAircraftSelect={handleAircraftSelect}
           onCivilAircraftSelect={handleCivilAircraftSelect}
           onVesselSelect={handleVesselSelect}
@@ -905,6 +909,39 @@ export default function GodEyeCommandCenter() {
         >
           {incidentPanelOpen ? <ChevronsRight className="h-4 w-4" /> : <ChevronsLeft className="h-4 w-4" />}
         </button>
+
+        {inspectedIncidentCluster ? (
+          <aside className="pointer-events-auto absolute left-3 top-24 z-50 flex max-h-[calc(100dvh-8rem)] w-[min(27rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-sm border border-cyan-200/18 bg-[#02080d]/94 shadow-[0_0_38px_rgba(0,0,0,0.58)] backdrop-blur-xl" role="dialog" aria-modal="false" aria-label="Exact incident cluster member inspection">
+            <div className="border-b border-cyan-200/10 px-4 py-3">
+              <div className="font-mono text-[9px] uppercase tracking-[0.24em] text-cyan-200/58">H3 r{inspectedIncidentCluster.resolution} spatial cluster · exact count</div>
+              <h2 className="mt-1 text-lg font-semibold tracking-tight text-white">{inspectedIncidentCluster.count.toLocaleString("en-US")} incidents · complete member list</h2>
+              <div className="mt-2 space-y-1 font-mono text-[9px] uppercase leading-relaxed tracking-[0.09em] text-white/52">
+                <div>showing {inspectedIncidentCluster.count.toLocaleString("en-US")} of {inspectedIncidentCluster.count.toLocaleString("en-US")} — no truncation, sampling, or cap</div>
+                <div>severity critical {inspectedIncidentCluster.criticalCount} · high {inspectedIncidentCluster.highCount} · medium {inspectedIncidentCluster.severityCounts.medium} · low {inspectedIncidentCluster.severityCounts.low}</div>
+                <div>spatial uncertainty/reference {inspectedIncidentCluster.spatiallyUncertainCount} · coarse {inspectedIncidentCluster.coarseSpatialCount} · unknown {inspectedIncidentCluster.unknownSpatialCount} · temporal uncertainty {inspectedIncidentCluster.temporalUncertaintyCount}</div>
+                <div>verified {inspectedIncidentCluster.verifiedCount} · unverified {inspectedIncidentCluster.unverifiedCount} · corroborated {inspectedIncidentCluster.corroboratedCount} · contested {inspectedIncidentCluster.contestedCount}</div>
+                <div className="normal-case tracking-normal">cell {inspectedIncidentCluster.cell}{inspectedIncidentCluster.parentCell ? ` · parent ${inspectedIncidentCluster.parentCell}` : ""}; weighted centroid is an aggregation anchor, not an incident origin or uncertainty boundary.</div>
+              </div>
+              <button type="button" onClick={() => setInspectedIncidentCluster(null)} className="mt-3 rounded-sm border border-white/12 px-2.5 py-1 font-mono text-[9px] uppercase tracking-[0.14em] text-white/62 transition hover:border-red-200/30 hover:text-red-100">Close inspection</button>
+            </div>
+            <ol className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+              {inspectedIncidentCluster.members.map((event, index) => (
+                <li key={`${event.id}-${index}`} className="border-b border-white/[0.055] py-1">
+                  <button type="button" onClick={() => { setInspectedIncidentCluster(null); handleEventSelect(event); }} className="w-full rounded-sm px-2 py-2 text-left transition hover:bg-cyan-300/[0.06]">
+                    <div className="flex items-start gap-2">
+                      <span className="font-mono text-[9px] text-white/32">{String(index + 1).padStart(2, "0")}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className={`block font-mono text-[8px] uppercase tracking-[0.17em] ${event.severity === "critical" ? "text-red-200" : event.severity === "high" ? "text-orange-200" : event.severity === "medium" ? "text-amber-200" : "text-white/42"}`}>{event.severity} · {event.category}</span>
+                        <span className="mt-1 block text-sm leading-snug text-white/88">{event.title}</span>
+                        <span className="mt-1 block font-mono text-[9px] uppercase tracking-[0.08em] text-white/38">{event.country} · {new Date(event.occurredAt).toISOString().replace("T", " ").slice(0, 19)}Z · id {event.id}</span>
+                      </span>
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </aside>
+        ) : null}
 
         <MapLegend freshnessSummary={layerFreshnessSummary.text} layerFreshness={layerFreshness} renderStatusStore={globeRenderStatusStore} />
 

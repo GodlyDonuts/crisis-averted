@@ -432,10 +432,10 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
               {renderStatus.frameP80Ms ? ` · p80 frame ${renderStatus.frameP80Ms.toFixed(1)} ms over ${renderStatus.frameWindows} measurement window${renderStatus.frameWindows === 1 ? "" : "s"}` : " · frame budget warming up"}.
             </p>
             <p>
-              Rendering {renderStatus.renderedTotal.toLocaleString()} adaptive objects in enabled layers; {renderStatus.omittedTotal.toLocaleString()} source records are omitted by adaptive culling in those layers. Omission is render-only: every record remains in filtering, playback, inspection, permalink, and export state. {renderStatus.batchingLabel}.
+              Rendering {renderStatus.renderedTotal.toLocaleString()} adaptive objects or exact incident-source representations in enabled layers; {renderStatus.omittedTotal.toLocaleString()} source records are omitted by adaptive culling in those layers. Omission is render-only: every record remains in filtering, playback, inspection, permalink, and export state. {renderStatus.batchingLabel}.
             </p>
             <p className="text-amber-100/44">
-              incidentUncertainty counts uncertainty rings/reticles only, not incident records: culled uncertainty geometry never removes the clickable central incident point or its exact coordinate/precision inspection.
+              incidentUncertainty counts uncertainty rings/reticles only, not incident records: culled uncertainty geometry never removes the clickable central incident point or its exact coordinate/precision inspection. Incident H3 aggregation is deterministic membership before culling; cluster counts are exact aggregated non-critical incidents, while rendered/omitted source counts never sample or mutate filter/export scope.
             </p>
             <details className="rounded-sm border border-white/8 bg-white/[0.025] px-2 py-1.5">
               <summary className="cursor-pointer font-mono text-[9px] uppercase tracking-[0.14em] text-white/38 hover:text-white/62">Exact per-layer adaptive counts</summary>
@@ -449,7 +449,7 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
                         {account.layerEnabled !== false && account.omitted ? ` · ${account.omitted} omitted` : ""}
                       </span>
                     </div>
-                    {account.layerEnabled !== false && (account.omitted > 0 || (account.staleRetained ?? 0) > 0 || (account.unknownTime ?? 0) > 0 || (account.integrityDropped ?? 0) > 0) ? (
+                    {account.layerEnabled !== false && (account.omitted > 0 || (account.aggregationMode !== undefined) || (account.staleRetained ?? 0) > 0 || (account.unknownTime ?? 0) > 0 || (account.integrityDropped ?? 0) > 0) ? (
                       <div className="pl-2 text-white/28">
                         {[
                           typeof account.cap === "number" ? `cap ${account.cap}` : null,
@@ -459,6 +459,12 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
                           typeof account.staleRetained === "number" && account.staleRetained > 0 ? `${account.staleRetained} stale last-known` : null,
                           typeof account.unknownTime === "number" && account.unknownTime > 0 ? `${account.unknownTime} unknown time` : null,
                           typeof account.integrityDropped === "number" && account.integrityDropped > 0 ? `${account.integrityDropped} parse/propagation failures` : null,
+                          account.aggregationMode === "h3-hierarchical" ? `H3 r${account.aggregationResolution} exact aggregation` : null,
+                          typeof account.glyphRendered === "number" && typeof account.glyphTotal === "number" ? `glyphs ${account.glyphRendered}/${account.glyphTotal}` : null,
+                          typeof account.clusteredEventsRendered === "number" && typeof account.clusteredEventsTotal === "number" ? `clustered source incidents ${account.clusteredEventsRendered}/${account.clusteredEventsTotal}` : null,
+                          typeof account.clusterGlyphRendered === "number" && typeof account.clusterGlyphTotal === "number" ? `cluster glyphs ${account.clusterGlyphRendered}/${account.clusterGlyphTotal}` : null,
+                          typeof account.unassignableEvents === "number" && account.unassignableEvents > 0 ? `${account.unassignableEvents} invalid-coordinate spatial omissions` : null,
+                          account.aggregationMode === "raw-incidents" ? `raw-point threshold ${account.rawPointThreshold}` : null,
                         ].filter(Boolean).join(" · ") || "adaptive pipeline"}
                       </div>
                     ) : null}
