@@ -16,7 +16,8 @@
     "validate:osint-chunks": "node ../scripts/validate-osint-chunks.mjs",
     "validate:source-governance": "node ../scripts/validate-source-governance.mjs",
     "validate:wasm-spatial": "node ../scripts/validate-wasm-spatial-index.mjs",
-    "validate:reliefweb-ingestion": "node ../scripts/validate-reliefweb-ingestion.mjs"
+    "validate:reliefweb-ingestion": "node ../scripts/validate-reliefweb-ingestion.mjs",
+    "validate-country-choropleth": "node ../scripts/validate-country-choropleth.mjs"
   },
   "dependencies": {
     "@elevenlabs/react": "^0.14.0",

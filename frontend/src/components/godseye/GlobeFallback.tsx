@@ -8,6 +8,7 @@ import { classifyIncidentSpatialPrecision, classifyNaturalEventSpatialPrecision 
 import type { OsintNaturalEvent } from "@/types/conflict";
 import { AlertTriangle } from "lucide-react";
 import { buildIncidentClusterModel, incidentGlyphFrameForResolution, type IncidentCluster } from "@/lib/incidentClustering";
+import type { CountryChoroplethModel } from "@/lib/countryChoropleth";
 
 interface GlobeFallbackProps {
   events: ConflictEvent[];
@@ -18,6 +19,7 @@ interface GlobeFallbackProps {
   nowMs?: number | null;
   onEventSelect: (event: ConflictEvent) => void;
   onIncidentClusterInspect: (cluster: IncidentCluster) => void;
+  countryChoropleth?: CountryChoroplethModel | null;
 }
 
 function projectX(lng: number) {
@@ -28,7 +30,7 @@ function projectY(lat: number) {
   return ((90 - lat) / 180) * 100;
 }
 
-export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, nowMs = null, onEventSelect, onIncidentClusterInspect }: GlobeFallbackProps) {
+export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, nowMs = null, onEventSelect, onIncidentClusterInspect, countryChoropleth = null }: GlobeFallbackProps) {
   const incidentModel = useMemo(() => buildIncidentClusterModel(events), [events]);
   const incidentFrame = useMemo(() => incidentGlyphFrameForResolution(incidentModel, 2), [incidentModel]);
   const fallbackGlyphCap = 140;
@@ -114,6 +116,23 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
           })}
           <div className="pointer-events-none absolute bottom-2 left-2 z-30 rounded-sm border border-amber-100/16 bg-black/64 px-2 py-1 font-mono text-[9px] uppercase tracking-[0.1em] text-amber-100/64">{incidentFrame.clusteringActive ? `H3 r2 exact aggregation · ${incidentFrame.clusteredEventCount}/${events.length} non-critical incidents clustered into ${incidentFrame.clusterGlyphCount} glyphs; ${incidentFrame.exemptCriticalEventCount} critical exempt; ${incidentFrame.unassignableEventCount} invalid-coordinate omitted` : `raw incidents · ${events.length} at/below threshold ${incidentModel.rawThreshold}`}{omittedGlyphCount > 0 ? ` · visual cap explicit: ${omittedGlyphCount} glyphs omitted` : " · no glyph omission"}</div>
         </div>
+
+
+        {countryChoropleth ? (
+          <section className="godseye-panel max-h-36 overflow-y-auto px-3 py-2" aria-label="Non-WebGL country evidence choropleth summary">
+            <div className="font-mono text-[9px] uppercase tracking-[0.16em] text-cyan-100/58">country/admin-0 exact incident evidence · zero baseline · no sovereignty adjudication</div>
+            <div className="mt-1 font-mono text-[9px] uppercase leading-relaxed tracking-[0.08em] text-white/48">
+              {countryChoropleth.totals.spatiallyAttributableCount}/{countryChoropleth.totals.inputEventCount} spatially attributable · country-only uncertain {countryChoropleth.totals.countryOnlyUncertainCount} · excluded {countryChoropleth.totals.excludedEventCount} · color count only, never severity/casualties · top 18 positive countries shown below
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {countryChoropleth.polygons.filter((polygon) => polygon.summary.incidentCount > 0).sort((a,b) => b.summary.incidentCount-a.summary.incidentCount || a.key.localeCompare(b.key)).slice(0,18).map((polygon) => (
+                <span key={polygon.key} className="rounded-sm border px-1.5 py-1 font-mono text-[9px] uppercase tracking-[0.08em] text-white/68" style={{ borderColor: polygon.summary.color, backgroundColor: polygon.summary.capRgba }} title={polygon.summary.overclaimingNotice}>
+                  {polygon.summary.neutralName} {polygon.summary.incidentCount}
+                </span>
+              ))}
+            </div>
+          </section>
+        ) : null}
 
         <ol className="godseye-panel grid gap-1 overflow-y-auto px-3 py-2 md:grid-cols-2" aria-label="Priority incident roster">
           {events.slice(0, 8).map((event) => (

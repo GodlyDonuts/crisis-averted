@@ -105,11 +105,14 @@ import {
   type IncidentGlyphFrame,
   type IncidentRenderGlyph,
 } from "@/lib/incidentClustering";
+import { countryChoroplethTooltip, type CountryChoroplethModel, type CountryIncidentSummary } from "@/lib/countryChoropleth";
+import { layerRegistryEntry } from "@/lib/layerRegistry";
 
 export type GodEyeVisualMode = "cinematic" | "satellite";
 
 export interface GodEyeLayerToggles {
   density: boolean;
+  countryChoropleth: boolean;
   beacons: boolean;
   signals: boolean;
   theaterLabels: boolean;
@@ -155,6 +158,8 @@ interface GodEyeGlobeProps {
   internetOutages: IodaInternetOutage[];
   gdeltGeoNews: GdeltGeoNewsMention[];
   reliefwebRecords: ReliefWebRecord[];
+  /** Exact country/admin-0 aggregation built by the parent from the same filtered/playback-scoped events array. */
+  countryChoropleth: CountryChoroplethModel | null;
   selectedEvent: ConflictEvent | null;
   selectedTheater: ConflictTheater | null;
   focusTarget: GodEyeFocusTarget | null;
@@ -176,6 +181,8 @@ interface GodEyeGlobeProps {
   onEventSelect: (event: ConflictEvent) => void;
   /** Opens the exact member inspection list when a finest-resolution H3 cluster cannot subdivide further. */
   onIncidentClusterInspect: (cluster: IncidentCluster) => void;
+  /** Opens exact underlying incident evidence for one source admin-0 feature. */
+  onCountryChoroplethInspect: (summary: CountryIncidentSummary) => void;
   onAircraftSelect: (aircraft: MilitaryAircraft) => void;
   onCivilAircraftSelect: (aircraft: OsintAircraft) => void;
   onVesselSelect: (vessel: OsintVessel) => void;
@@ -952,6 +959,7 @@ export default function GodEyeGlobe({
   internetOutages,
   gdeltGeoNews,
   reliefwebRecords,
+  countryChoropleth,
   selectedEvent,
   selectedTheater,
   focusTarget,
@@ -970,6 +978,7 @@ export default function GodEyeGlobe({
   onRenderStatus,
   onEventSelect,
   onIncidentClusterInspect,
+  onCountryChoroplethInspect,
   onAircraftSelect,
   onCivilAircraftSelect,
   onVesselSelect,
@@ -982,12 +991,12 @@ export default function GodEyeGlobe({
   const globeRef = useRef<GlobeInstance | null>(null);
   const materialRef = useRef<ShaderMaterial | null>(null);
   const [viewFocus, setViewFocus] = useState({ lat: 20, lng: 0, altitude: 2.2 });
+  const hoveredCountryKeyRef = useRef<string | null>(null);
   const [wasmCore, setWasmCore] = useState<GodseyeWasmCore | null>(null);
   const cloudsRef = useRef<Mesh | null>(null);
   const layersRef = useRef(layers);
   const getInitialCameraRef = useRef(getInitialCamera);
   const onCameraChangeRef = useRef(onCameraChange);
-  const [countryFeatures, setCountryFeatures] = useState<CountryFeature[]>([]);
   const bloomPassRef = useRef<UnrealBloomPass | null>(null);
   const earthTexturesRef = useRef<Texture[]>([]);
   const particleTexturesRef = useRef<Map<string, CanvasTexture>>(new Map());
@@ -1050,6 +1059,8 @@ export default function GodEyeGlobe({
     }
     return counts;
   }, [events]);
+
+  const countryFeatures = useMemo((): CountryFeature[] => countryChoropleth?.polygons.map((polygon) => polygon.feature as CountryFeature) ?? [], [countryChoropleth]);
 
   const borderPaths = useMemo((): BorderPath[] => {
     return countryFeatures.flatMap((feature) => {
@@ -1478,19 +1489,6 @@ export default function GodEyeGlobe({
   const internetOutageRetention = retentionForLayer(layerFreshness, "internetOutages");
   const gdeltRetention = retentionForLayer(layerFreshness, "gdeltGeoNews");
   const reliefwebRetention = retentionForLayer(layerFreshness, "reliefwebHumanitarian");
-
-  // Load country boundaries locally once.
-  useEffect(() => {
-    let cancelled = false;
-    fetch(assetPath("/data/ne_110m_admin_0_countries.geojson"))
-      .then((response) => response.json())
-      .then((geojson: { features?: CountryFeature[] }) => {
-        if (cancelled) return;
-        setCountryFeatures(geojson.features ?? []);
-      })
-      .catch((error) => console.error("Unable to load country boundaries", error));
-    return () => { cancelled = true; };
-  }, []);
 
   // Initialize the WebGL globe and the cinematic Earth rendering stack.
   useEffect(() => {
@@ -1952,6 +1950,53 @@ export default function GodEyeGlobe({
 
   }, [events, layers.density, playbackFrame, transitionMs, pointColor, visualMode]);
 
+  // Country/admin-0 choropleth. The registry contract fixes altitude/side color so cap color is the
+  // only data encoding. This uses the sole globe.gl polygons layer intentionally; when disabled the
+  // data array is emptied rather than hiding geometry through transparent materials.
+  useEffect(() => {
+    const globe = globeRef.current;
+    if (!globe) return;
+    if (!layers.countryChoropleth || !countryChoropleth) {
+      globe.polygonsData([]);
+      return;
+    }
+    const layer = layerRegistryEntry("countryChoropleth");
+    globe
+      .polygonsData(countryChoropleth.polygons)
+      .polygonGeoJsonGeometry("geometry")
+      .polygonAltitude(() => 0.0022)
+      .polygonCapColor((polygon: object) => {
+        const datum = polygon as typeof countryChoropleth.polygons[number];
+        return datum.key === hoveredCountryKeyRef.current ? "rgba(255,255,255,0.26)" : datum.summary.capRgba;
+      })
+      .polygonSideColor(() => "rgba(0,0,0,0)")
+      .polygonStrokeColor(() => "rgba(205,224,235,0.17)")
+      .polygonCapCurvatureResolution(renderProfile.polygonCapCurvatureResolution)
+      .polygonsTransitionDuration(reducedMotion || reducedEffects ? 0 : 320)
+      .polygonLabel((polygon: object) => {
+        const datum = polygon as typeof countryChoropleth.polygons[number];
+        const body = escapeHtml(countryChoroplethTooltip(datum.summary, Boolean(playbackFrame))).replace(/\n/g, "<br/>");
+        const note = escapeHtml(countryChoropleth.neutralityNotice);
+        return `<div class="godseye-tooltip godseye-tooltip--wide"><div class="godseye-tooltip__eyebrow" style="color:#d5c164">COUNTRY EVIDENCE CHOROPLETH · ${escapeHtml(layer.label.toUpperCase())}</div><div class="godseye-tooltip__meta">${body}</div><div class="godseye-tooltip__meta" style="opacity:.72">${note}</div></div>`;
+      })
+      .onPolygonHover((polygon: object | null) => {
+        const key = (polygon as typeof countryChoropleth.polygons[number] | null)?.key ?? null;
+        if (hoveredCountryKeyRef.current !== key) {
+          hoveredCountryKeyRef.current = key;
+          // Reapply only the color accessor on actual feature-enter/feature-exit transitions; no
+          // React rerender or polygonsData rebuild is needed for this interaction-only highlight.
+          globe.polygonCapColor((candidate: object) => {
+            const datum = candidate as typeof countryChoropleth.polygons[number];
+            return datum.key === key ? "rgba(255,255,255,0.26)" : datum.summary.capRgba;
+          });
+        }
+      })
+      .onPolygonClick((polygon: object) => {
+        const datum = polygon as typeof countryChoropleth.polygons[number];
+        onCountryChoroplethInspect(datum.summary);
+      });
+  }, [layers.countryChoropleth, countryChoropleth, renderProfile.polygonCapCurvatureResolution, reducedMotion, reducedEffects, playbackFrame, onCountryChoroplethInspect, visualMode]);
+
   // Borders and vector projections use adaptive resolution without cross-layer playback churn.
   //
   // Path-layer organization assessment: globe.gl exposes exactly one paths layer per instance, so
@@ -2397,6 +2442,12 @@ export default function GodEyeGlobe({
     const accounts = {
       incidents: accountWithLayerEnabled(incidentRenderLedger, true),
       incidentUncertainty: accountWithLayerEnabled(incidentUncertaintySelection.account, true),
+      countryChoropleth: accountWithLayerEnabled({
+        total: countryChoropleth?.totals.boundaryFeatureCount ?? 0,
+        rendered: layers.countryChoropleth && countryChoropleth ? countryChoropleth.totals.validBoundaryFeatureCount : 0,
+        omitted: Math.max(0, (countryChoropleth?.totals.boundaryFeatureCount ?? 0) - (layers.countryChoropleth && countryChoropleth ? countryChoropleth.totals.validBoundaryFeatureCount : 0)),
+        cap: countryChoropleth?.totals.boundaryFeatureCount ?? 0,
+      }, layers.countryChoropleth),
       militaryAircraft: accountWithLayerEnabled(transportRenderAccount(militarySelection, militaryAircraft.length, militaryTransport.entries), layers.aircraft),
       civilAircraft: accountWithLayerEnabled(transportRenderAccount(civilAircraftSelection, aircraft.length, civilTransport.entries), layers.civilAviation),
       vessels: accountWithLayerEnabled(transportRenderAccount(vesselSelection, vessels.length, vesselTransport.entries), layers.maritime),
@@ -2433,7 +2484,7 @@ export default function GodEyeGlobe({
       accounts,
       ...totals,
     });
-  }, [onRenderStatus, incidentRenderLedger, incidentUncertaintySelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
+  }, [onRenderStatus, incidentRenderLedger, incidentUncertaintySelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, layers.countryChoropleth, countryChoropleth, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
 
   // Deterministic quality application: high-DPI budget, bloom, texture filtering, and satellite tile ceilings.
   useEffect(() => {

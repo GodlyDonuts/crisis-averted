@@ -5,6 +5,7 @@ import type { GlobeRenderStatusStore } from "@/lib/globeRendering";
 import { useGlobeRenderStatus } from "@/hooks/useGlobeRenderStatus";
 import { INCIDENT_CLUSTER_BAND_LABEL, INCIDENT_CLUSTER_RADIUS_BINDING, INCIDENT_CLUSTER_RAW_EVENT_THRESHOLD } from "@/lib/incidentClustering";
 import { INCIDENT_HEATMAP_WEIGHT_BINDING, INCIDENT_RADIUS_BINDING, NON_INCIDENT_SPATIAL_SEMANTICS, SPATIAL_PRECISION_LEGEND_ENTRIES } from "@/lib/spatialPrecision";
+import { COUNTRY_CHOROPLETH_BREAKS, COUNTRY_CHOROPLETH_COLOR_BINDING, NATURAL_EARTH_NEUTRALITY_NOTICE } from "@/lib/countryChoropleth";
 
 function Swatch({ color, shape = "round" }: { color: string; shape?: "round" | "square" | "hex" }) {
   const radius = shape === "round" ? "999px" : shape === "hex" ? "2px" : "1px";
@@ -45,6 +46,7 @@ export function MapLegend({
   const renderStatus = useGlobeRenderStatus(renderStatusStore);
   const uncertaintyAccount = renderStatus?.accounts.incidentUncertainty ?? null;
   const incidentAccount = renderStatus?.accounts.incidents ?? null;
+  const countryAccount = renderStatus?.accounts.countryChoropleth ?? null;
   const precisionEntries = precisionOrder.map((key) => SPATIAL_PRECISION_LEGEND_ENTRIES.find((entry) => entry.precisionClass === key)).filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
 
   const legendBody = (
@@ -75,6 +77,26 @@ export function MapLegend({
             Exact intensity input: {INCIDENT_RADIUS_BINDING.intensityFormula}
           </p>
         </div>
+      </section>
+
+      <section className="mt-2 border-t border-white/8 pt-2" aria-label="Country evidence choropleth scale">
+        <p className="font-mono text-[8px] uppercase tracking-[0.18em] text-amber-100/48">Country evidence choropleth — exact count-only scale</p>
+        <div className="mt-1.5 space-y-1 font-mono text-[8px] uppercase leading-snug tracking-[0.055em] text-white/50">
+          {COUNTRY_CHOROPLETH_BREAKS.map((item) => (
+            <LegendRow key={item.label} text={`${item.label} exact spatially attributable incidents · ${item.color}`}>
+              <Swatch color={item.color} shape="square" />
+            </LegendRow>
+          ))}
+          <LegendRow text="fixed flat altitude 0.0022; transparent sides; constant stroke/alpha; hover highlight is interaction-only and encodes no data">
+            <span aria-hidden="true" className="inline-block h-3 w-3 border border-[#cde0eb]/40 bg-[#1f3e6e]/40" />
+          </LegendRow>
+        </div>
+        <p className="mt-1 font-mono text-[7px] normal-case leading-relaxed tracking-[0.03em] text-white/38">
+          {COUNTRY_CHOROPLETH_COLOR_BINDING} Country-only publisher precision contributes to inspection uncertainty but never the color count. Coarse, offshore/airspace, unlocated, overlapping-boundary-ambiguous, and unmatched records are explicit exclusions. {NATURAL_EARTH_NEUTRALITY_NOTICE}
+        </p>
+        <p className="mt-1 font-mono text-[8px] uppercase leading-relaxed tracking-[0.06em] text-cyan-100/48">
+          {countryAccount ? `admin-0 source features ${countryAccount.rendered}/${countryAccount.total} rendered · zero baseline explicit · no adaptive data omission` : "admin-0 source-feature ledger initializes with the globe"}
+        </p>
       </section>
 
       <section className="mt-2 border-t border-white/8 pt-2" aria-label="Deterministic incident aggregation">

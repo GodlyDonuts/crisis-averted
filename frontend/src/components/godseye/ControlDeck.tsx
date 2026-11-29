@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Binoculars, Clock3, Cloud, Compass, Download, FileJson, FileText, HandHeart, Hexagon, Network, Newspaper, Orbit, Pause, Plane, Play, Sheet, Ship, Leaf, Radio, ScanLine, Signal, Radar, SlidersHorizontal, Tags, Waypoints, WifiOff, X } from "lucide-react";
+import { Binoculars, Clock3, Cloud, Compass, Download, FileJson, FileText, HandHeart, Hexagon, Network, Newspaper, Orbit, Pause, Plane, Play, Sheet, Ship, Leaf, Map as MapIcon, Radio, ScanLine, Signal, Radar, SlidersHorizontal, Tags, Waypoints, WifiOff, X } from "lucide-react";
 import type { CategoryGroup, ConflictEvent, SeverityKey, TimelineBucket, TimeWindowKey } from "@/types/conflict";
 import type { IncidentTemporalCoverage } from "@/lib/incidentTime";
 import type { IncidentPlaybackController } from "@/hooks/useIncidentPlayback";
@@ -55,6 +55,7 @@ const TIME_WINDOWS: { key: TimeWindowKey; label: string }[] = [
 
 const LAYER_CONTROLS: { key: keyof GodEyeLayerToggles; label: string; icon: typeof ScanLine }[] = [
   { key: "density", label: "Density", icon: Hexagon },
+  { key: "countryChoropleth", label: "Countries", icon: MapIcon },
   { key: "beacons", label: "Beacons", icon: Radio },
   { key: "signals", label: "Signals", icon: Waypoints },
   { key: "theaterLabels", label: "Labels", icon: Tags },

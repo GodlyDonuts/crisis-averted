@@ -113,6 +113,8 @@ export const DEFAULT_OPERATOR_LAYERS: GodEyeLayerToggles = {
   internetOutages: true,
   gdeltGeoNews: true,
   reliefwebHumanitarian: true,
+  // Appended last so pre-choropleth permalink bit positions remain stable.
+  countryChoropleth: true,
 };
 
 export function createDefaultOperatorUrlState(): OperatorUrlState {

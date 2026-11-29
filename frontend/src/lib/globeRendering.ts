@@ -13,6 +13,7 @@ export type RingAnimationMode = "animated" | "slow" | "static";
 export interface GlobeRenderCaps {
   incidents: number;
   incidentUncertainty: number;
+  countryChoropleth: number;
   militaryAircraft: number;
   civilAircraft: number;
   vessels: number;
@@ -50,6 +51,8 @@ export interface GlobeRenderQualityProfile {
   satelliteTileMaxLevel: number;
   trackSampleCount: number;
   ringAnimation: RingAnimationMode;
+  /** Angular degrees used to interpolate choropleth polygon caps; fixed data does not change, only tessellation cost does. */
+  polygonCapCurvatureResolution: number;
   htmlPulse: boolean;
   scanlines: boolean;
   /** Whether signal-arc dash animation runs. Static arcs still render; only the flow animation stops. */
@@ -95,6 +98,7 @@ const BASE_CAPS: Record<RenderDetailLevel, GlobeRenderCaps> = {
   0: {
     incidents: 190,
     incidentUncertainty: 48,
+    countryChoropleth: 177,
     militaryAircraft: 120,
     civilAircraft: 260,
     vessels: 380,
@@ -113,6 +117,7 @@ const BASE_CAPS: Record<RenderDetailLevel, GlobeRenderCaps> = {
   1: {
     incidents: 320,
     incidentUncertainty: 76,
+    countryChoropleth: 177,
     militaryAircraft: 190,
     civilAircraft: 480,
     vessels: 650,
@@ -131,6 +136,7 @@ const BASE_CAPS: Record<RenderDetailLevel, GlobeRenderCaps> = {
   2: {
     incidents: 430,
     incidentUncertainty: 110,
+    countryChoropleth: 177,
     militaryAircraft: 240,
     civilAircraft: 700,
     vessels: 900,
@@ -158,6 +164,7 @@ const TIER_CAP_SCALE: Record<RenderQualityTier, number> = {
 const MIN_CAPS: GlobeRenderCaps = {
   incidents: 30,
   incidentUncertainty: 8,
+  countryChoropleth: 177,
   militaryAircraft: 12,
   civilAircraft: 25,
   vessels: 25,
@@ -178,6 +185,7 @@ function scaleCaps(base: GlobeRenderCaps, tier: RenderQualityTier): GlobeRenderC
   const scale = TIER_CAP_SCALE[tier];
   return {
     incidents: Math.max(MIN_CAPS.incidents, Math.round(base.incidents * scale)),
+    countryChoropleth: base.countryChoropleth,
     incidentUncertainty: Math.max(MIN_CAPS.incidentUncertainty, Math.round(base.incidentUncertainty * scale)),
     militaryAircraft: Math.max(MIN_CAPS.militaryAircraft, Math.round(base.militaryAircraft * scale)),
     civilAircraft: Math.max(MIN_CAPS.civilAircraft, Math.round(base.civilAircraft * scale)),
@@ -221,6 +229,7 @@ const BLOOM_STRENGTH_SCALE: Record<RenderQualityTier, number> = { full: 1, balan
 const SATELLITE_TILE_MAX_LEVEL: Record<RenderQualityTier, number> = { full: 17, balanced: 12, constrained: 9, minimal: 7 };
 const TRACK_SAMPLE_COUNT: Record<RenderQualityTier, number> = { full: 8, balanced: 6, constrained: 5, minimal: 4 };
 const RING_ANIMATION: Record<RenderQualityTier, RingAnimationMode> = { full: "animated", balanced: "animated", constrained: "slow", minimal: "static" };
+const POLYGON_CAP_CURVATURE_RESOLUTION: Record<RenderQualityTier, number> = { full: 5, balanced: 7, constrained: 10, minimal: 14 };
 const HTML_PULSE: Record<RenderQualityTier, boolean> = { full: true, balanced: true, constrained: false, minimal: false };
 const SCANLINES: Record<RenderQualityTier, boolean> = { full: true, balanced: true, constrained: false, minimal: false };
 const ANIMATE_ARCS: Record<RenderQualityTier, boolean> = { full: true, balanced: true, constrained: true, minimal: false };
@@ -248,6 +257,7 @@ export function globeRenderQualityProfile(tier: RenderQualityTier, detailLevel: 
     satelliteTileMaxLevel: SATELLITE_TILE_MAX_LEVEL[tier],
     trackSampleCount: TRACK_SAMPLE_COUNT[tier],
     ringAnimation: RING_ANIMATION[tier],
+    polygonCapCurvatureResolution: POLYGON_CAP_CURVATURE_RESOLUTION[tier],
     htmlPulse: HTML_PULSE[tier],
     scanlines: SCANLINES[tier],
     animateArcs: ANIMATE_ARCS[tier],
@@ -834,6 +844,7 @@ export function accountForCappedLayer(total: number, rendered: number, cap: numb
 export type RenderAccountKey =
   | "incidents"
   | "incidentUncertainty"
+  | "countryChoropleth"
   | "militaryAircraft"
   | "civilAircraft"
   | "vessels"
@@ -852,6 +863,7 @@ export type RenderAccountKey =
 export const RENDER_ACCOUNT_KEYS: RenderAccountKey[] = [
   "incidents",
   "incidentUncertainty",
+  "countryChoropleth",
   "militaryAircraft",
   "civilAircraft",
   "vessels",

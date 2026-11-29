@@ -19,6 +19,8 @@ import { useDomainConvergence } from "@/hooks/useDomainConvergence";
 import { useWatchRules } from "@/hooks/useWatchRules";
 import { useOperatorUrlStateSync } from "@/hooks/useOperatorUrlStateSync";
 import { useGlobeRenderStatusStore } from "@/hooks/useGlobeRenderStatus";
+import { useNaturalEarthCountries } from "@/hooks/useNaturalEarthCountries";
+import { buildCountryIncidentChoropleth, type CountryIncidentSummary } from "@/lib/countryChoropleth";
 import { analyzeEscalationSurge } from "@/lib/escalationSurge";
 import { evaluateWatchRules } from "@/lib/watchRules";
 import { measureIncidentTemporalCoverage } from "@/lib/incidentTime";
@@ -126,6 +128,8 @@ export default function GodEyeCommandCenter() {
   const [selectedVessel, setSelectedVessel] = useState<OsintVessel | null>(null);
   const [selectedReliefWebRecord, setSelectedReliefWebRecord] = useState<ReliefWebRecord | null>(null);
   const [inspectedIncidentCluster, setInspectedIncidentCluster] = useState<IncidentCluster | null>(null);
+  const [inspectedCountry, setInspectedCountry] = useState<CountryIncidentSummary | null>(null);
+  const naturalEarthCountries = useNaturalEarthCountries();
   const [sourcePanelOpen, setSourcePanelOpen] = useState(false);
   const [globeUnavailable, setGlobeUnavailable] = useState(false);
   const [reducedEffects, setReducedEffects] = useState(false);
@@ -209,6 +213,10 @@ export default function GodEyeCommandCenter() {
     if (!playback.active || !playback.frame) return null;
     return { start: playback.frame.start, endExclusive: playback.frame.endExclusive, mode: playback.mode };
   }, [playback.active, playback.frame, playback.mode]);
+  const countryChoropleth = useMemo(() => {
+    if (!naturalEarthCountries.features) return null;
+    return buildCountryIncidentChoropleth(temporalEvents, naturalEarthCountries.features, { playbackFrame: globePlaybackFrame });
+  }, [temporalEvents, naturalEarthCountries.features, globePlaybackFrame]);
   const pausePlayback = playback.pause;
 
   // Multi-domain convergence is computed over the full filter scope (not the playback
@@ -739,6 +747,7 @@ export default function GodEyeCommandCenter() {
           nowMs={freshnessNowMs}
           onEventSelect={handleEventSelect}
           onIncidentClusterInspect={setInspectedIncidentCluster}
+          countryChoropleth={countryChoropleth}
         />
       ) : (
         <GodEyeGlobe
@@ -773,6 +782,12 @@ export default function GodEyeCommandCenter() {
           onRenderStatus={handleGlobeRenderStatus}
           onEventSelect={handleEventSelect}
           onIncidentClusterInspect={setInspectedIncidentCluster}
+          countryChoropleth={countryChoropleth}
+          onCountryChoroplethInspect={(summary) => {
+            setInspectedIncidentCluster(null);
+            setInspectedCountry(summary);
+            focusCamera(summary.focusLat, summary.focusLng, 1.05, `country-${summary.key}`);
+          }}
           onAircraftSelect={handleAircraftSelect}
           onCivilAircraftSelect={handleCivilAircraftSelect}
           onVesselSelect={handleVesselSelect}
@@ -949,6 +964,41 @@ export default function GodEyeCommandCenter() {
                   </button>
                 </li>
               ))}
+            </ol>
+          </aside>
+        ) : null}
+
+        {inspectedCountry ? (
+          <aside className="pointer-events-auto absolute left-3 top-24 z-50 flex max-h-[calc(100dvh-8rem)] w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-sm border border-[#d5c164]/24 bg-[#080a05]/95 shadow-[0_0_38px_rgba(0,0,0,0.58)] backdrop-blur-xl" role="dialog" aria-modal="false" aria-label="Exact country incident evidence inspection">
+            <div className="border-b border-[#d5c164]/12 px-4 py-3">
+              <div className="font-mono text-[9px] uppercase tracking-[0.24em] text-[#ead77a]/62">Natural Earth admin-0 evidence · exact count</div>
+              <h2 className="mt-1 text-lg font-semibold tracking-tight text-white">{inspectedCountry.neutralName} · {inspectedCountry.incidentCount.toLocaleString("en-US")} spatially attributable incidents</h2>
+              <div className="mt-2 space-y-1 font-mono text-[9px] uppercase leading-relaxed tracking-[0.09em] text-white/52">
+                <div>showing {inspectedCountry.events.length} of {inspectedCountry.incidentCount} — complete spatially attributable list, no truncation</div>
+                <div>point precision {inspectedCountry.pointPrecisionCount} · other subnational {inspectedCountry.subnationalPrecisionCount} · boundary-disambiguated {inspectedCountry.boundaryDisambiguatedCount} · metadata fallback {inspectedCountry.metadataFallbackCount} · low-precision attribution {inspectedCountry.lowPrecisionAttributionCount}</div>
+                <div>country-only uncertain records {inspectedCountry.countryOnlyUncertainCount} — counted only at country scale and uncertainty-badged in the complete list</div>
+                <div>corroborated {inspectedCountry.corroboratedCount} · authoritative {inspectedCountry.confirmedAuthoritativeCount} · multi-family {inspectedCountry.multiFamilyIncidentCount} · contested {inspectedCountry.contestedCount}</div>
+                <div>reported killed best/point sum {inspectedCountry.casualties.reportedKilledBestOrPoint}; UCDP low/best/high {inspectedCountry.casualties.ucdpLowTotal}/{inspectedCountry.casualties.ucdpBestTotal}/{inspectedCountry.casualties.ucdpHighTotal}; displacement report sum {inspectedCountry.casualties.reportedDisplacedSum}</div>
+                <div className="normal-case tracking-normal">{inspectedCountry.casualties.casualtyUnknownOrZeroAmbiguityNote}. {inspectedCountry.casualties.displacementAdditivityNote}.</div>
+                <div className="normal-case tracking-normal">{inspectedCountry.overclaimingNotice} {inspectedCountry.boundaryNote ? `Source boundary note: ${inspectedCountry.boundaryNote}.` : ""}</div>
+              </div>
+              <button type="button" onClick={() => setInspectedCountry(null)} className="mt-3 rounded-sm border border-white/12 px-2.5 py-1 font-mono text-[9px] uppercase tracking-[0.14em] text-white/62 transition hover:border-red-200/30 hover:text-red-100">Close country inspection</button>
+            </div>
+            <ol className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+              {inspectedCountry.events.map((event, index) => { const uncertain = inspectedCountry.countryOnlyEvents.some((candidate) => candidate.id === event.id); return (
+                <li key={`${event.id}-${index}`} className="border-b border-white/[0.055] py-1">
+                  <button type="button" onClick={() => { setInspectedCountry(null); handleEventSelect(event); }} className="w-full rounded-sm px-2 py-2 text-left transition hover:bg-[#d5c164]/[0.06]">
+                    <div className="flex items-start gap-2">
+                      <span className="font-mono text-[9px] text-white/32">{String(index + 1).padStart(2, "0")}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className={`block font-mono text-[8px] uppercase tracking-[0.17em] ${uncertain ? "text-cyan-200/72" : event.severity === "critical" ? "text-red-200" : event.severity === "high" ? "text-orange-200" : event.severity === "medium" ? "text-amber-200" : "text-white/42"}`}>{uncertain ? "country-only uncertain · " : ""}{event.severity} · {event.category}</span>
+                        <span className="mt-1 block text-sm leading-snug text-white/88">{event.title}</span>
+                        <span className="mt-1 block font-mono text-[9px] uppercase tracking-[0.08em] text-white/38">{event.country} · {new Date(event.occurredAt).toISOString().replace("T", " ").slice(0, 19)}Z · id {event.id}</span>
+                      </span>
+                    </div>
+                  </button>
+                </li>
+              ); })}
             </ol>
           </aside>
         ) : null}
