@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Binoculars, Clock3, Cloud, Compass, Download, FileJson, FileText, HandHeart, Hexagon, Network, Newspaper, Orbit, Pause, Plane, Play, Sheet, Ship, Leaf, Map as MapIcon, Radio, ScanLine, Signal, Radar, SlidersHorizontal, Tags, Waypoints, WifiOff, X } from "lucide-react";
+import { Binoculars, Clock3, Cloud, Compass, Download, Gauge, FileJson, FileText, HandHeart, Hexagon, Network, Newspaper, Orbit, Pause, Plane, Play, Sheet, Ship, Leaf, Map as MapIcon, Radio, ScanLine, Signal, Radar, SlidersHorizontal, Tags, Waypoints, WifiOff, X } from "lucide-react";
 import type { CategoryGroup, ConflictEvent, SeverityKey, TimelineBucket, TimeWindowKey } from "@/types/conflict";
 import type { IncidentTemporalCoverage } from "@/lib/incidentTime";
 import type { IncidentPlaybackController } from "@/hooks/useIncidentPlayback";
@@ -33,6 +33,7 @@ interface ControlDeckProps {
   layerFreshness?: Partial<Record<FreshnessLayerKey, LayerFreshnessStatus>>;
   watchOpen?: boolean;
   watchAlertCount?: number;
+  performanceHudOpen?: boolean;
   surgeSignalCount?: number;
   /** Builds the full analyst export bundle artifacts on demand (pure, deterministic given the workspace state). */
   buildAnalystExport?: () => AnalystExportArtifacts;
@@ -42,6 +43,7 @@ interface ControlDeckProps {
   onToggleLayer: (layer: keyof GodEyeLayerToggles) => void;
   onToggleConvergence?: () => void;
   onToggleWatch?: () => void;
+  onTogglePerformanceHud?: () => void;
   onAutoRotateChange: (value: boolean) => void;
   onTourActiveChange: (value: boolean) => void;
 }
@@ -107,6 +109,7 @@ export default function ControlDeck({
   layerFreshness,
   watchOpen = false,
   watchAlertCount = 0,
+  performanceHudOpen = false,
   surgeSignalCount = 0,
   buildAnalystExport,
   onTimeWindowChange,
@@ -115,6 +118,7 @@ export default function ControlDeck({
   onToggleLayer,
   onToggleConvergence,
   onToggleWatch,
+  onTogglePerformanceHud,
   onAutoRotateChange,
   onTourActiveChange,
 }: ControlDeckProps) {
@@ -297,6 +301,19 @@ export default function ControlDeck({
               ) : surgeSignalCount > 0 ? (
                 <span className="rounded-sm bg-white/[0.07] px-1 text-[9px] text-white/52">{surgeSignalCount}</span>
               ) : null}
+            </button>
+          ) : null}
+
+          {onTogglePerformanceHud ? (
+            <button
+              type="button"
+              onClick={onTogglePerformanceHud}
+              aria-pressed={performanceHudOpen}
+              title="Operator performance HUD — fixed-window frame cadence, actual renderer.info counters, browser-exposed JS heap only, adaptive totals, and layer-fault isolation caveats"
+              className={`flex h-8 items-center gap-1.5 rounded-sm border px-2.5 font-mono text-[10px] uppercase tracking-[0.12em] transition ${performanceHudOpen ? "border-cyan-200/30 bg-cyan-300/[0.1] text-cyan-100" : "border-white/10 bg-white/[0.025] text-white/42 hover:text-white/72"}`}
+            >
+              <Gauge className="h-3.5 w-3.5" />
+              Perf
             </button>
           ) : null}
 

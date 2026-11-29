@@ -295,6 +295,18 @@ checks.push('frame-budget-transitions');
     accounts,
     renderedTotal: m.RENDER_ACCOUNT_KEYS.length,
     omittedTotal: 0,
+    performance: null,
+    layerErrors: [],
+    layerErrorSummary: {
+      totalErrors: 0,
+      deactivatedLayerCount: 0,
+      dataPreparationErrors: 0,
+      layerApplicationErrors: 0,
+      sharedPrimitiveApplicationErrors: 0,
+      initializationErrors: 0,
+      sharedFailureDomainErrors: 0,
+      isolatedLayerErrors: 0,
+    },
   };
   assertEqual(store.publish(status), true, 'first publish');
   assertEqual(store.publish({ ...status }), false, 'semantic duplicate suppressed');

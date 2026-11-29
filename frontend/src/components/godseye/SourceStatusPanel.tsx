@@ -454,19 +454,42 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
             <p className="text-amber-100/44">
               incidentUncertainty counts uncertainty rings/reticles only, not incident records: culled uncertainty geometry never removes the clickable central incident point or its exact coordinate/precision inspection. Incident H3 aggregation is deterministic membership before culling; cluster counts are exact aggregated non-critical incidents, while rendered/omitted source counts never sample or mutate filter/export scope.
             </p>
+            {renderStatus.layerErrors.length > 0 ? (
+              <div className="rounded-sm border border-amber-200/16 bg-amber-300/[0.045] px-2 py-1.5" role="status">
+                <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.14em] text-amber-100/68">
+                  <AlertTriangle className="h-3 w-3" /> {renderStatus.layerErrorSummary.totalErrors} isolated layer fault{renderStatus.layerErrorSummary.totalErrors === 1 ? "" : "s"} · {renderStatus.layerErrorSummary.deactivatedLayerCount} layer/batch subjects deactivated
+                </div>
+                <div className="mt-1 space-y-1 font-mono text-[8.5px] uppercase leading-relaxed tracking-[0.07em] text-amber-100/52">
+                  {renderStatus.layerErrors.slice(0, 5).map((layerError) => (
+                    <div key={layerError.key} title={layerError.recovery}>
+                      {layerError.label} · {layerError.stage} · {layerError.sharedFailureDomain ? "shared primitive batch" : "isolated batch"} · {layerError.message}
+                    </div>
+                  ))}
+                  {renderStatus.layerErrors.length > 5 ? <div>+{renderStatus.layerErrors.length - 5} additional guarded faults</div> : null}
+                </div>
+                <p className="mt-1 font-mono text-[8.5px] uppercase leading-relaxed tracking-[0.07em] text-white/30">
+                  Recovery is automatic on the next input, toggle, quality change, or globe remount. Shared paths/points/particles failures can hide several semantic layers together; this is not claimed as per-layer GPU isolation.
+                </p>
+              </div>
+            ) : null}
             <details className="rounded-sm border border-white/8 bg-white/[0.025] px-2 py-1.5">
               <summary className="cursor-pointer font-mono text-[9px] uppercase tracking-[0.14em] text-white/38 hover:text-white/62">Exact per-layer adaptive counts</summary>
               <div className="mt-2 space-y-1 font-mono text-[9px] leading-relaxed text-white/42">
                 {Object.entries(renderStatus.accounts).map(([key, account]) => (
                   <div key={key}>
                     <div className="flex justify-between gap-2">
-                      <span>{key}{account.layerEnabled === false ? " · layer off" : ""}</span>
+                      <span>{key}{account.layerEnabled === false ? " · layer off" : ""}{account.layerDeactivated ? " · isolated off" : ""}</span>
                       <span>
-                        {account.layerEnabled === false ? "off" : `${account.rendered}/${account.total}`}
-                        {account.layerEnabled !== false && account.omitted ? ` · ${account.omitted} omitted` : ""}
+                        {account.layerEnabled === false ? "off" : account.layerDeactivated ? "deactivated" : `${account.rendered}/${account.total}`}
+                        {account.layerEnabled !== false && !account.layerDeactivated && account.omitted ? ` · ${account.omitted} omitted` : ""}
                       </span>
                     </div>
-                    {account.layerEnabled !== false && (account.omitted > 0 || (account.aggregationMode !== undefined) || (account.staleRetained ?? 0) > 0 || (account.unknownTime ?? 0) > 0 || (account.integrityDropped ?? 0) > 0) ? (
+                    {account.layerDeactivated ? (
+                      <div className="pl-2 text-amber-100/44">
+                        guarded {account.layerErrorStage ?? "layer"} fault · {account.layerError ?? "layer deactivated"} · retry automatic on input/toggle/quality/remount
+                      </div>
+                    ) : null}
+                    {account.layerEnabled !== false && !account.layerDeactivated && (account.omitted > 0 || (account.aggregationMode !== undefined) || (account.staleRetained ?? 0) > 0 || (account.unknownTime ?? 0) > 0 || (account.integrityDropped ?? 0) > 0) ? (
                       <div className="pl-2 text-white/28">
                         {[
                           typeof account.cap === "number" ? `cap ${account.cap}` : null,

@@ -17,7 +17,8 @@
     "validate:source-governance": "node ../scripts/validate-source-governance.mjs",
     "validate:wasm-spatial": "node ../scripts/validate-wasm-spatial-index.mjs",
     "validate:reliefweb-ingestion": "node ../scripts/validate-reliefweb-ingestion.mjs",
-    "validate-country-choropleth": "node ../scripts/validate-country-choropleth.mjs"
+    "validate-country-choropleth": "node ../scripts/validate-country-choropleth.mjs",
+    "validate:performance-isolation": "node ../scripts/validate-godseye-performance-isolation.mjs"
   },
   "dependencies": {
     "@elevenlabs/react": "^0.14.0",

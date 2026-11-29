@@ -46,10 +46,13 @@ import { TransportDetailPanel } from "./TransportDetailPanel";
 import { ReliefWebDetailPanel } from "./ReliefWebDetailPanel";
 import { SourceStatusPanel } from "./SourceStatusPanel";
 import { GlobeFallback } from "./GlobeFallback";
+import { GlobeErrorBoundary } from "./GlobeErrorBoundary";
+import { PerformanceHud } from "./PerformanceHud";
 import { ConvergenceInspector } from "./ConvergenceInspector";
 import { WatchCenter } from "./WatchCenter";
 import BootSequence from "./BootSequence";
 import type { GodEyeFocusTarget, GodEyeLayerToggles, GodEyeVisualMode } from "./GodEyeGlobe";
+import { createLayerErrorState, type GlobeRootFailure } from "@/lib/layerErrorIsolation";
 
 const GodEyeGlobe = dynamic(() => import("./GodEyeGlobe"), {
   ssr: false,
@@ -131,7 +134,9 @@ export default function GodEyeCommandCenter() {
   const [inspectedCountry, setInspectedCountry] = useState<CountryIncidentSummary | null>(null);
   const naturalEarthCountries = useNaturalEarthCountries();
   const [sourcePanelOpen, setSourcePanelOpen] = useState(false);
+  const [performanceHudOpen, setPerformanceHudOpen] = useState(false);
   const [globeUnavailable, setGlobeUnavailable] = useState(false);
+  const [globeFailure, setGlobeFailure] = useState<GlobeRootFailure | null>(null);
   const [reducedEffects, setReducedEffects] = useState(false);
   const [freshnessNowMs, setFreshnessNowMs] = useState<number | null>(null);
   const globeRenderStatusStore = useGlobeRenderStatusStore();
@@ -213,10 +218,33 @@ export default function GodEyeCommandCenter() {
     if (!playback.active || !playback.frame) return null;
     return { start: playback.frame.start, endExclusive: playback.frame.endExclusive, mode: playback.mode };
   }, [playback.active, playback.frame, playback.mode]);
-  const countryChoropleth = useMemo(() => {
-    if (!naturalEarthCountries.features) return null;
-    return buildCountryIncidentChoropleth(temporalEvents, naturalEarthCountries.features, { playbackFrame: globePlaybackFrame });
+  const countryChoroplethPreparation = useMemo(() => {
+    if (!naturalEarthCountries.features) return { model: null, error: null };
+    try {
+      return {
+        model: buildCountryIncidentChoropleth(temporalEvents, naturalEarthCountries.features, { playbackFrame: globePlaybackFrame }),
+        error: null,
+      };
+    } catch (error) {
+      return {
+        model: null,
+        error: createLayerErrorState({
+          layerId: "countryChoropleth",
+          registryLayerId: "countryChoropleth",
+          label: "Country evidence choropleth aggregation",
+          primitive: "polygons",
+          stage: "data-preparation",
+          error,
+          deactivated: true,
+        }),
+      };
+    }
   }, [temporalEvents, naturalEarthCountries.features, globePlaybackFrame]);
+  const countryChoropleth = countryChoroplethPreparation.model;
+  const externalGlobeLayerErrors = useMemo(
+    () => countryChoroplethPreparation.error ? [countryChoroplethPreparation.error] : [],
+    [countryChoroplethPreparation.error],
+  );
   const pausePlayback = playback.pause;
 
   // Multi-domain convergence is computed over the full filter scope (not the playback
@@ -291,6 +319,7 @@ export default function GodEyeCommandCenter() {
     setSelectedVessel(null);
     setSelectedReliefWebRecord(null);
     setSourcePanelOpen(nextState.panels.source);
+    setPerformanceHudOpen(nextState.performanceHud);
     setTheaterPanelOpen(nextState.panels.theater);
     setIncidentPanelOpen(nextState.panels.incident);
     setConvergenceOpen(nextState.panels.inspector === "convergence");
@@ -338,6 +367,7 @@ export default function GodEyeCommandCenter() {
     },
     selectedEventId,
     refreshPaused: paused,
+    performanceHud: performanceHudOpen,
     panels: {
       theater: theaterPanelOpen,
       incident: incidentPanelOpen,
@@ -364,6 +394,7 @@ export default function GodEyeCommandCenter() {
     incidentPanelOpen,
     layers,
     paused,
+    performanceHudOpen,
     playbackActive,
     playbackFrameIndex,
     playbackFrameStart,
@@ -516,6 +547,7 @@ export default function GodEyeCommandCenter() {
     focusTarget,
     paused,
     sourcePanelOpen,
+    performanceHudOpen,
     theaterPanelOpen,
     incidentPanelOpen,
     convergenceOpen,
@@ -544,7 +576,11 @@ export default function GodEyeCommandCenter() {
   const handleGlobeRenderStatus = useCallback((status: Parameters<typeof globeRenderStatusStore.publish>[0]) => {
     globeRenderStatusStore.publish(status);
   }, [globeRenderStatusStore]);
-  const handleGlobeRenderFailure = useCallback(() => setGlobeUnavailable(true), []);
+  const handleGlobeRenderFailure = useCallback((failure: GlobeRootFailure) => {
+    globeRenderStatusStore.clear();
+    setGlobeFailure(failure);
+    setGlobeUnavailable(true);
+  }, [globeRenderStatusStore]);
 
   const handleEventSelect = useCallback((event: ConflictEvent) => {
     setAutoRotate(false);
@@ -748,54 +784,58 @@ export default function GodEyeCommandCenter() {
           onEventSelect={handleEventSelect}
           onIncidentClusterInspect={setInspectedIncidentCluster}
           countryChoropleth={countryChoropleth}
+          failure={globeFailure}
         />
       ) : (
-        <GodEyeGlobe
-          key={visualMode}
-          events={temporalEvents}
-          theaters={theaters}
-          militaryAircraft={osintSnapshot.militaryAircraft}
-          aircraft={osintSnapshot.aircraft}
-          vessels={osintSnapshot.vessels}
-          satellites={osintSnapshot.satellites}
-          launches={osintSnapshot.launches}
-          naturalEvents={osintSnapshot.naturalEvents}
-          gpsInterference={osintSnapshot.gpsInterference}
-          internetOutages={osintSnapshot.internetOutages}
-          gdeltGeoNews={osintSnapshot.gdeltGeoNews}
-          reliefwebRecords={osintSnapshot.reliefwebRecords}
-          selectedEvent={selectedEvent}
-          selectedTheater={selectedTheater}
-          focusTarget={focusTarget}
-          getInitialCamera={getInitialCamera}
-          layers={layers}
-          visualMode={visualMode}
-          autoRotate={autoRotate}
-          playbackFrame={globePlaybackFrame}
-          reducedMotion={playback.reducedMotion}
-          reducedEffects={reducedEffects}
-          nowMs={freshnessNowMs}
-          layerFreshness={layerFreshness}
-          selectedMilitaryAircraft={selectedAircraft}
-          selectedCivilAircraft={selectedCivilAircraft}
-          selectedVessel={selectedVessel}
-          onRenderStatus={handleGlobeRenderStatus}
-          onEventSelect={handleEventSelect}
-          onIncidentClusterInspect={setInspectedIncidentCluster}
-          countryChoropleth={countryChoropleth}
-          onCountryChoroplethInspect={(summary) => {
-            setInspectedIncidentCluster(null);
-            setInspectedCountry(summary);
-            focusCamera(summary.focusLat, summary.focusLng, 1.05, `country-${summary.key}`);
-          }}
-          onAircraftSelect={handleAircraftSelect}
-          onCivilAircraftSelect={handleCivilAircraftSelect}
-          onVesselSelect={handleVesselSelect}
-          onReliefWebSelect={handleReliefWebSelect}
-          onTheaterSelect={handleTheaterSelect}
-          onCameraChange={handleCameraChange}
-          onRenderFailure={handleGlobeRenderFailure}
-        />
+        <GlobeErrorBoundary onRenderFailure={handleGlobeRenderFailure}>
+          <GodEyeGlobe
+            key={visualMode}
+            events={temporalEvents}
+            theaters={theaters}
+            militaryAircraft={osintSnapshot.militaryAircraft}
+            aircraft={osintSnapshot.aircraft}
+            vessels={osintSnapshot.vessels}
+            satellites={osintSnapshot.satellites}
+            launches={osintSnapshot.launches}
+            naturalEvents={osintSnapshot.naturalEvents}
+            gpsInterference={osintSnapshot.gpsInterference}
+            internetOutages={osintSnapshot.internetOutages}
+            gdeltGeoNews={osintSnapshot.gdeltGeoNews}
+            reliefwebRecords={osintSnapshot.reliefwebRecords}
+            selectedEvent={selectedEvent}
+            selectedTheater={selectedTheater}
+            focusTarget={focusTarget}
+            getInitialCamera={getInitialCamera}
+            layers={layers}
+            visualMode={visualMode}
+            autoRotate={autoRotate}
+            playbackFrame={globePlaybackFrame}
+            reducedMotion={playback.reducedMotion}
+            reducedEffects={reducedEffects}
+            nowMs={freshnessNowMs}
+            layerFreshness={layerFreshness}
+            selectedMilitaryAircraft={selectedAircraft}
+            selectedCivilAircraft={selectedCivilAircraft}
+            selectedVessel={selectedVessel}
+            onRenderStatus={handleGlobeRenderStatus}
+            onEventSelect={handleEventSelect}
+            onIncidentClusterInspect={setInspectedIncidentCluster}
+            countryChoropleth={countryChoropleth}
+            onCountryChoroplethInspect={(summary) => {
+              setInspectedIncidentCluster(null);
+              setInspectedCountry(summary);
+              focusCamera(summary.focusLat, summary.focusLng, 1.05, `country-${summary.key}`);
+            }}
+            onAircraftSelect={handleAircraftSelect}
+            onCivilAircraftSelect={handleCivilAircraftSelect}
+            onVesselSelect={handleVesselSelect}
+            onReliefWebSelect={handleReliefWebSelect}
+            onTheaterSelect={handleTheaterSelect}
+            onCameraChange={handleCameraChange}
+            onRenderFailure={handleGlobeRenderFailure}
+            externalLayerErrors={externalGlobeLayerErrors}
+          />
+        </GlobeErrorBoundary>
       )}
 
       <div className="pointer-events-none absolute inset-0 z-20">
@@ -836,6 +876,14 @@ export default function GodEyeCommandCenter() {
             reducedEffects={reducedEffects}
             onReducedEffectsChange={setReducedEffects}
             onClose={() => setSourcePanelOpen(false)}
+          />
+        ) : null}
+
+        {performanceHudOpen ? (
+          <PerformanceHud
+            renderStatusStore={globeRenderStatusStore}
+            globeFailure={globeFailure}
+            onClose={() => setPerformanceHudOpen(false)}
           />
         ) : null}
 
@@ -1025,6 +1073,7 @@ export default function GodEyeCommandCenter() {
           layerFreshness={layerFreshness}
           watchOpen={watchOpen}
           watchAlertCount={watchEvaluation.stats.triggeredRuleCount}
+          performanceHudOpen={performanceHudOpen}
           surgeSignalCount={surgeSignalCount}
           buildAnalystExport={buildExportArtifacts}
           onTimeWindowChange={handleTimeWindowChange}
@@ -1033,6 +1082,7 @@ export default function GodEyeCommandCenter() {
           onToggleLayer={handleToggleLayer}
           onToggleConvergence={handleToggleConvergence}
           onToggleWatch={handleToggleWatch}
+          onTogglePerformanceHud={() => setPerformanceHudOpen((open) => !open)}
           onAutoRotateChange={setAutoRotate}
           onTourActiveChange={setTourActive}
         />

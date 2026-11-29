@@ -1,3 +1,6 @@
+import type { GlobePerformanceTelemetry } from "./globePerformance";
+import type { GodEyeLayerErrorState, LayerErrorIsolationSummary, LayerIsolationStage } from "./layerErrorIsolation";
+
 /**
  * Deterministic adaptive-rendering primitives for the Godseye globe.
  *
@@ -813,11 +816,36 @@ export interface RenderedCountAccount {
    * that objects in a toggled-off layer are on screen.
    */
   layerEnabled?: boolean;
+  /** True when guarded preparation/application deactivated the layer for this input generation. */
+  layerDeactivated?: boolean;
+  /** Sanitized operator-facing layer fault message; never a stack or raw object payload. */
+  layerError?: string;
+  layerErrorStage?: LayerIsolationStage;
 }
 
 /** Attaches the operator layer-toggle state to an adaptive account without altering its pipeline numbers. */
 export function accountWithLayerEnabled(account: RenderedCountAccount, layerEnabled: boolean): RenderedCountAccount {
   return { ...account, layerEnabled };
+}
+
+/**
+ * Decorates an account with truthful isolation state. The source/adaptive numbers are retained for
+ * diagnosis, but summaries treat a deactivated layer as off-screen rather than counting stale pipeline
+ * projections as rendered objects.
+ */
+export function accountWithLayerIsolation(
+  account: RenderedCountAccount,
+  layerEnabled: boolean,
+  layerError?: Pick<GodEyeLayerErrorState, "message" | "stage"> | null,
+): RenderedCountAccount {
+  const enabledAccount = accountWithLayerEnabled(account, layerEnabled);
+  if (!layerError) return enabledAccount;
+  return {
+    ...enabledAccount,
+    layerDeactivated: true,
+    layerError: layerError.message,
+    layerErrorStage: layerError.stage,
+  };
 }
 
 export function accountFromSelection<T>(selection: AdaptiveViewportSelection<T>): RenderedCountAccount {
@@ -894,6 +922,11 @@ export interface GodEyeRenderStatus {
   accounts: Record<RenderAccountKey, RenderedCountAccount>;
   renderedTotal: number;
   omittedTotal: number;
+  /** Latest completed fixed-window observability sample; null while warmup/window collection is incomplete. */
+  performance: GlobePerformanceTelemetry | null;
+  /** Truthful guarded data/application faults. Empty means no isolated layer fault is currently active. */
+  layerErrors: GodEyeLayerErrorState[];
+  layerErrorSummary: LayerErrorIsolationSummary;
 }
 
 /**
@@ -906,7 +939,7 @@ export function summarizeRenderAccounts(accounts: Record<RenderAccountKey, Rende
   let omittedTotal = 0;
   for (const key of RENDER_ACCOUNT_KEYS) {
     const account = accounts[key];
-    if (!account || account.layerEnabled === false) continue;
+    if (!account || account.layerEnabled === false || account.layerDeactivated === true) continue;
     renderedTotal += account.rendered;
     omittedTotal += account.omitted;
   }
@@ -955,8 +988,59 @@ function semanticStatusKey(status: GodEyeRenderStatus): string {
         account.unassignableEvents ?? -1,
         account.rawPointThreshold ?? -1,
         account.layerEnabled === false ? 0 : 1,
+        account.layerDeactivated === true ? 1 : 0,
+        account.layerError ?? "",
+        account.layerErrorStage ?? "",
       ];
     }),
+    status.performance ? [
+      status.performance.framesObserved,
+      status.performance.warmupRemaining,
+      status.performance.pendingFrames,
+      status.performance.completedWindows,
+      status.performance.frameWindow ? [
+        status.performance.frameWindow.windowIndex,
+        status.performance.frameWindow.frameCount,
+        status.performance.frameWindow.meanMs,
+        status.performance.frameWindow.p50Ms,
+        status.performance.frameWindow.p80Ms,
+        status.performance.frameWindow.p95Ms,
+        status.performance.frameWindow.maxMs,
+        status.performance.frameWindow.fps,
+      ] : null,
+      status.performance.renderer ? [
+        status.performance.renderer.available,
+        status.performance.renderer.frameCounter,
+        status.performance.renderer.framesInWindow,
+        status.performance.renderer.drawCalls,
+        status.performance.renderer.triangles,
+        status.performance.renderer.points,
+        status.performance.renderer.lines,
+        status.performance.renderer.drawCallsPerFrame,
+        status.performance.renderer.trianglesPerFrame,
+        status.performance.renderer.geometries,
+        status.performance.renderer.textures,
+        status.performance.renderer.programs,
+      ] : null,
+      [
+        status.performance.memory.available,
+        status.performance.memory.usedBytes,
+        status.performance.memory.totalBytes,
+        status.performance.memory.limitBytes,
+      ],
+    ] : null,
+    status.layerErrors.map((error) => [
+      error.key,
+      error.layerId,
+      error.registryLayerId ?? "",
+      error.label,
+      error.primitive,
+      error.stage,
+      error.message,
+      error.deactivated,
+      error.sharedFailureDomain,
+    ]),
+    status.layerErrorSummary,
   ]);
 }
 
@@ -964,6 +1048,8 @@ export interface GlobeRenderStatusStore {
   getSnapshot: () => GodEyeRenderStatus | null;
   subscribe: (listener: () => void) => () => void;
   publish: (status: GodEyeRenderStatus) => boolean;
+  /** Remove stale telemetry when the renderer/root failure domain is torn down. */
+  clear: () => void;
 }
 
 /** Tiny external store so high-frequency render diagnostics do not re-render the command-center tree. */
@@ -984,6 +1070,12 @@ export function createGlobeRenderStatusStore(): GlobeRenderStatusStore {
       snapshotKey = nextKey;
       for (const listener of listeners) listener();
       return true;
+    },
+    clear() {
+      if (snapshot === null) return;
+      snapshot = null;
+      snapshotKey = "";
+      for (const listener of listeners) listener();
     },
   };
 }

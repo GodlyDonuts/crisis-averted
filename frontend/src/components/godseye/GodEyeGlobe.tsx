@@ -65,7 +65,7 @@ import {
   FrameBudgetController,
   accountForCappedLayer,
   accountFromSelection,
-  accountWithLayerEnabled,
+  accountWithLayerIsolation,
   cachedTrackProjectionFor,
   createBatchedParticleGroups,
   detectDeviceQualityTier,
@@ -92,6 +92,7 @@ import {
   type RenderedCountAccount,
 } from "@/lib/globeRendering";
 import {
+  INCIDENT_CLUSTER_ALGORITHM_VERSION,
   INCIDENT_CLUSTER_RAW_EVENT_THRESHOLD,
   buildIncidentClusterModel,
   clusteredRepresentationCount,
@@ -102,11 +103,36 @@ import {
   incidentHasH3AssignableCoordinates,
   representedIncidentCount,
   type IncidentCluster,
+  type IncidentClusterModel,
+  type IncidentClusterResolution,
   type IncidentGlyphFrame,
   type IncidentRenderGlyph,
 } from "@/lib/incidentClustering";
 import { countryChoroplethTooltip, type CountryChoroplethModel, type CountryIncidentSummary } from "@/lib/countryChoropleth";
 import { layerRegistryEntry } from "@/lib/layerRegistry";
+import {
+  FrameWindowMonitor,
+  createRendererInfoProjector,
+  primeRendererInfoTelemetry,
+  projectBrowserMemory,
+  rendererInfoInputFrom,
+  sampleRendererInfoTelemetry,
+  type GlobePerformanceTelemetry,
+} from "@/lib/globePerformance";
+import {
+  createGlobeRootFailure,
+  createLayerErrorState,
+  guardObjectMethods,
+  layerErrorKey,
+  mergeLayerErrorCollections,
+  normalizeLayerErrorMessage,
+  removeLayerError,
+  summarizeLayerErrorIsolation,
+  upsertLayerError,
+  type GlobeRootFailure,
+  type GodEyeLayerErrorState,
+  type LayerErrorInput,
+} from "@/lib/layerErrorIsolation";
 
 export type GodEyeVisualMode = "cinematic" | "satellite";
 
@@ -190,7 +216,10 @@ interface GodEyeGlobeProps {
   onTheaterSelect: (theater: ConflictTheater) => void;
   /** Raw globe center notifications. Consumers must throttle/persist outside React if they use this for URL state. */
   onCameraChange?: (camera: GodEyeCameraState) => void;
-  onRenderFailure?: () => void;
+  /** Root WebGL/initialization failure callback. Layer-local faults are isolated instead of using this root path. */
+  onRenderFailure?: (failure: GlobeRootFailure) => void;
+  /** Preparation faults already isolated by the parent (currently exact country/admin-0 aggregation). */
+  externalLayerErrors?: GodEyeLayerErrorState[];
 }
 
 interface CountryFeature {
@@ -938,6 +967,57 @@ function incidentRenderAccount(frame: IncidentGlyphFrame, selection: AdaptiveVie
   };
 }
 
+interface GuardedLayerPreparation<T> {
+  value: T;
+  error: unknown | null;
+}
+
+/** Catch preparation faults inside one layer computation so React rendering can continue with an empty visual layer. */
+function guardLayerPreparation<T>(compute: () => T, fallback: () => T): GuardedLayerPreparation<T> {
+  try {
+    return { value: compute(), error: null };
+  } catch (error) {
+    return { value: fallback(), error };
+  }
+}
+
+function emptyIncidentGlyphFrame(inputEventCount: number): IncidentGlyphFrame {
+  return {
+    algorithmVersion: `${INCIDENT_CLUSTER_ALGORITHM_VERSION}+isolated-empty`,
+    clusteringActive: false,
+    resolution: null,
+    inputEventCount,
+    glyphs: [],
+    clusters: [],
+    glyphsByEventId: new Map(),
+    clusterGlyphCount: 0,
+    singletonGlyphCount: 0,
+    clusteredEventCount: 0,
+    unassignableEventCount: 0,
+    exemptCriticalEventCount: 0,
+    representedEventCount: 0,
+    maximumClusterCount: 0,
+  };
+}
+
+/** Structurally valid empty model used only after incident aggregation itself has been fault-isolated. */
+function emptyIncidentClusterModel(inputEventCount: number): IncidentClusterModel {
+  const rawFrame = emptyIncidentGlyphFrame(inputEventCount);
+  const frames = [1, 2, 3, 4, 5].reduce((accumulator, resolution) => {
+    accumulator[resolution as IncidentClusterResolution] = { ...rawFrame, resolution: resolution as IncidentClusterResolution };
+    return accumulator;
+  }, {} as IncidentClusterModel["frames"]);
+  return {
+    algorithmVersion: `${INCIDENT_CLUSTER_ALGORITHM_VERSION}+isolated-empty`,
+    inputEventCount,
+    rawThreshold: INCIDENT_CLUSTER_RAW_EVENT_THRESHOLD,
+    invalidCoordinateCount: 0,
+    indexableEventCount: 0,
+    rawFrame,
+    frames,
+  };
+}
+
 function buildOrbitPosition(radius: number, angle: number, inclination: number): Vector3 {
   return new Vector3(
     radius * Math.cos(angle),
@@ -986,6 +1066,7 @@ export default function GodEyeGlobe({
   onTheaterSelect,
   onCameraChange,
   onRenderFailure,
+  externalLayerErrors = [],
 }: GodEyeGlobeProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const globeRef = useRef<GlobeInstance | null>(null);
@@ -1018,6 +1099,9 @@ export default function GodEyeGlobe({
   // measurement window (~1Hz at 60fps) so published frame diagnostics never go stale when no tier
   // transition or camera move happens to re-render the component.
   const [frameWindowsCompleted, setFrameWindowsCompleted] = useState(0);
+  const performanceTelemetryRef = useRef<GlobePerformanceTelemetry | null>(null);
+  const [performanceWindowSequence, setPerformanceWindowSequence] = useState(0);
+  const [applicationLayerErrors, setApplicationLayerErrors] = useState<GodEyeLayerErrorState[]>([]);
   const qualityTier = reducedEffects ? moreConstrainedTier(runtimeQualityTier, "constrained") : runtimeQualityTier;
   const qualityTierRef = useRef<RenderQualityTier>(qualityTier);
   const freshnessNowMs = nowMs ?? Number.NaN;
@@ -1043,6 +1127,62 @@ export default function GodEyeGlobe({
     freshnessNowRef.current = freshnessNowMs;
   }, [freshnessNowMs]);
 
+  const clearLayerApplicationError = useCallback((key: string) => {
+    setApplicationLayerErrors((current) => {
+      const next = removeLayerError(current, key);
+      return next.length === current.length ? current : next;
+    });
+  }, []);
+
+  const recordLayerApplicationError = useCallback((
+    input: Omit<LayerErrorInput, "error" | "stage" | "recovery">,
+    error: unknown,
+  ) => {
+    const stage = input.sharedFailureDomain ? "shared-primitive-application" as const : "layer-application" as const;
+    const isolated = createLayerErrorState({
+      ...input,
+      stage,
+      error,
+      deactivated: true,
+    });
+    setApplicationLayerErrors((current) => {
+      const next = upsertLayerError(current, isolated);
+      return next.length === current.length && next.every((item, index) => item === current[index]) ? current : next;
+    });
+  }, []);
+
+  /**
+   * Guarded imperative layer application. A synchronous application failure clears the smallest
+   * truthful primitive batch, records an operator-visible error, and leaves the rest of the globe
+   * tree mounted. Shared globe.gl primitives are explicitly marked as shared failure domains
+   * rather than pretending per-layer WebGL/GPU isolation exists.
+   */
+  const guardedGlobeForLayer = useCallback((
+    globe: GlobeInstance,
+    input: Omit<LayerErrorInput, "error" | "stage" | "recovery">,
+    dataMethod: PropertyKey,
+    clearMethod: PropertyKey,
+  ): GlobeInstance => {
+    const stage = input.sharedFailureDomain ? "shared-primitive-application" as const : "layer-application" as const;
+    const key = layerErrorKey(input.layerId, stage);
+    return guardObjectMethods(globe, {
+      dataMethod,
+      clearMethod,
+      onSuccess: () => clearLayerApplicationError(key),
+      onFailure: (error, cleanupError) => {
+        if (cleanupError && onRenderFailure) {
+          // A guard that cannot clear its primitive cannot honestly claim layer deactivation.
+          // Escalate only that un-isolatable case to the truthful root fallback.
+          console.error("Godseye guarded layer cleanup failed after application fault", cleanupError);
+          const detail = `${normalizeLayerErrorMessage(error)}; primitive cleanup failed: ${normalizeLayerErrorMessage(cleanupError)}`;
+          onRenderFailure(createGlobeRootFailure("runtime-error", new Error(detail)));
+          return;
+        }
+        recordLayerApplicationError(input, error);
+      },
+    });
+  }, [clearLayerApplicationError, onRenderFailure, recordLayerApplicationError]);
+
   useEffect(() => {
     let active = true;
     void loadGodseyeWasm().then((core) => { if (active) setWasmCore(core); });
@@ -1062,8 +1202,8 @@ export default function GodEyeGlobe({
 
   const countryFeatures = useMemo((): CountryFeature[] => countryChoropleth?.polygons.map((polygon) => polygon.feature as CountryFeature) ?? [], [countryChoropleth]);
 
-  const borderPaths = useMemo((): BorderPath[] => {
-    return countryFeatures.flatMap((feature) => {
+  const borderPathsPreparation = useMemo(() => guardLayerPreparation(
+    (): BorderPath[] => countryFeatures.flatMap((feature) => {
       const names = [feature.properties.NAME, feature.properties.ADMIN]
         .filter((name): name is string => Boolean(name))
         .map(normalizeCountryKey);
@@ -1072,8 +1212,10 @@ export default function GodEyeGlobe({
         ...path,
         intensity: Math.min(1, count / 90),
       }));
-    });
-  }, [affectedCountries, countryFeatures]);
+    }),
+    () => [],
+  ), [affectedCountries, countryFeatures]);
+  const borderPaths = borderPathsPreparation.value;
 
   const detailLevel = detailLevelForAltitude(viewFocus.altitude);
   const renderProfile = useMemo(() => globeRenderQualityProfile(qualityTier, detailLevel), [qualityTier, detailLevel]);
@@ -1083,11 +1225,16 @@ export default function GodEyeGlobe({
   // it is semantically valid: the one-to-one raw-point regime. In clustered mode the adaptive
   // candidates are already aggregated glyphs, so raw-incident WASM pages cannot represent them;
   // glyph selection remains deterministic and bounded instead of truncating aggregation input.
-  const incidentClusterModel = useMemo(() => buildIncidentClusterModel(events), [events]);
-  const incidentGlyphFrame = useMemo(
+  const incidentClusterPreparation = useMemo(() => guardLayerPreparation(
+    () => buildIncidentClusterModel(events),
+    () => emptyIncidentClusterModel(events.length),
+  ), [events]);
+  const incidentClusterModel = incidentClusterPreparation.value;
+  const incidentGlyphPreparation = useMemo(() => guardLayerPreparation(
     () => incidentGlyphFrameForAltitude(incidentClusterModel, viewFocus.altitude),
-    [incidentClusterModel, viewFocus.altitude],
-  );
+    () => emptyIncidentGlyphFrame(events.length),
+  ), [incidentClusterModel, viewFocus.altitude, events.length]);
+  const incidentGlyphFrame = incidentGlyphPreparation.value;
   const incidentClusteringActive = incidentGlyphFrame.clusteringActive;
   const selectedPopulationEvent = useMemo(() => {
     if (!selectedEvent) return null;
@@ -1162,10 +1309,14 @@ export default function GodEyeGlobe({
 
   // Spatial-uncertainty geometry is independently budgeted; central incident points stay clickable even when their rings/reticles are culled. The exact count
   // is disclosed in the adaptive render ledger rather than hidden as a styling limitation.
-  const incidentUncertaintyCandidates = useMemo(() => events.flatMap((event) => {
-    const assessment = incidentSpatialAssessmentFor(event);
-    return assessment.requiresUncertaintyGeometry ? [{ event, assessment }] : [];
-  }), [events]);
+  const incidentUncertaintyPreparation = useMemo(() => guardLayerPreparation(
+    () => events.flatMap((event) => {
+      const assessment = incidentSpatialAssessmentFor(event);
+      return assessment.requiresUncertaintyGeometry ? [{ event, assessment }] : [];
+    }),
+    () => [],
+  ), [events]);
+  const incidentUncertaintyCandidates = incidentUncertaintyPreparation.value;
   const incidentUncertaintySelection = useMemo(() => {
     const renderedIncidentIds = new Set(interactiveEvents.map((event) => event.id));
     const pool = incidentUncertaintyCandidates.filter(({ event }) => renderedIncidentIds.has(event.id));
@@ -1273,48 +1424,99 @@ export default function GodEyeGlobe({
   const satellitePropagationFailureCount = Math.max(0, satelliteRecords.length - satellitePositions.length);
   const satelliteIntegrityDropped = satelliteParseFailureCount + satellitePropagationFailureCount;
 
-  const militaryTransport = useMemo(() => {
-    const result = classifyTransportRecords(
-      militaryAircraft,
-      (item) => item.lastContact ?? null,
-      DOMAIN_FRESHNESS_POLICIES["military-aviation"],
-      freshnessNowMs,
-      "military position contact",
-    );
-    return {
-      ...result,
-      byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
-      renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
-    };
-  }, [militaryAircraft, freshnessNowMs]);
-  const civilTransport = useMemo(() => {
-    const result = classifyTransportRecords(
-      aircraft,
-      (item) => item.lastContact,
-      DOMAIN_FRESHNESS_POLICIES["civil-aviation"],
-      freshnessNowMs,
-      "civil position contact",
-    );
-    return {
-      ...result,
-      byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
-      renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
-    };
-  }, [aircraft, freshnessNowMs]);
-  const vesselTransport = useMemo(() => {
-    const result = classifyTransportRecords(
-      vessels,
-      (item) => item.timestamp,
-      DOMAIN_FRESHNESS_POLICIES["ais-vessel"],
-      freshnessNowMs,
-      "AIS position report",
-    );
-    return {
-      ...result,
-      byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
-      renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
-    };
-  }, [vessels, freshnessNowMs]);
+  const militaryTransportPreparation = useMemo(() => guardLayerPreparation(
+    () => {
+      const result = classifyTransportRecords(
+        militaryAircraft,
+        (item) => item.lastContact ?? null,
+        DOMAIN_FRESHNESS_POLICIES["military-aviation"],
+        freshnessNowMs,
+        "military position contact",
+      );
+      return {
+        ...result,
+        byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+        renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
+      };
+    },
+    () => {
+      const result = classifyTransportRecords(
+        [] as MilitaryAircraft[],
+        (item) => item.lastContact ?? null,
+        DOMAIN_FRESHNESS_POLICIES["military-aviation"],
+        freshnessNowMs,
+        "military position contact",
+      );
+      return {
+        ...result,
+        byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+        renderableRecords: [] as MilitaryAircraft[],
+      };
+    },
+  ), [militaryAircraft, freshnessNowMs]);
+  const militaryTransport = militaryTransportPreparation.value;
+  const civilTransportPreparation = useMemo(() => guardLayerPreparation(
+    () => {
+      const result = classifyTransportRecords(
+        aircraft,
+        (item) => item.lastContact,
+        DOMAIN_FRESHNESS_POLICIES["civil-aviation"],
+        freshnessNowMs,
+        "civil position contact",
+      );
+      return {
+        ...result,
+        byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+        renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
+      };
+    },
+    () => {
+      const result = classifyTransportRecords(
+        [] as OsintAircraft[],
+        (item) => item.lastContact,
+        DOMAIN_FRESHNESS_POLICIES["civil-aviation"],
+        freshnessNowMs,
+        "civil position contact",
+      );
+      return {
+        ...result,
+        byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+        renderableRecords: [] as OsintAircraft[],
+      };
+    },
+  ), [aircraft, freshnessNowMs]);
+  const civilTransport = civilTransportPreparation.value;
+  const vesselTransportPreparation = useMemo(() => guardLayerPreparation(
+    () => {
+      const result = classifyTransportRecords(
+        vessels,
+        (item) => item.timestamp,
+        DOMAIN_FRESHNESS_POLICIES["ais-vessel"],
+        freshnessNowMs,
+        "AIS position report",
+      );
+      return {
+        ...result,
+        byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+        renderableRecords: result.entries.filter((entry) => entry.renderPosition).map((entry) => entry.record),
+      };
+    },
+    () => {
+      const result = classifyTransportRecords(
+        [] as OsintVessel[],
+        (item) => item.timestamp,
+        DOMAIN_FRESHNESS_POLICIES["ais-vessel"],
+        freshnessNowMs,
+        "AIS position report",
+      );
+      return {
+        ...result,
+        byRecord: new Map(result.entries.map((entry) => [entry.record, entry])),
+        renderableRecords: [] as OsintVessel[],
+      };
+    },
+  ), [vessels, freshnessNowMs]);
+  const vesselTransport = vesselTransportPreparation.value;
 
   const militarySelection = useMemo(() => selectViewportAdaptiveItems(militaryTransport.renderableRecords, {
     focusLat: viewFocus.lat,
@@ -1390,19 +1592,23 @@ export default function GodEyeGlobe({
 
   // Each cell's reticle path is built once per snapshot and carried on the center record, so
   // viewport re-selection never rebuilds unchanged h3 boundary geometry in the shared paths layer.
-  const gpsInterferenceCenters = useMemo(() => gpsInterference.map((cell) => {
-    const [lat, lng] = cellToLatLng(cell.hex);
-    const boundary = cellToBoundary(cell.hex);
-    const ring = [...boundary, boundary[0]];
-    const path: BorderPath = {
-      points: ring.map(([pointLat, pointLng]) => [pointLat, pointLng, 0.0065] as [number, number, number]),
-      intensity: cell.affectedShare,
-      kind: "gps" as const,
-      tooltip: gpsInterferenceTooltip(cell),
-      gpsCell: cell,
-    };
-    return { ...cell, lat, lng, path };
-  }), [gpsInterference]);
+  const gpsInterferencePreparation = useMemo(() => guardLayerPreparation(
+    () => gpsInterference.map((cell) => {
+      const [lat, lng] = cellToLatLng(cell.hex);
+      const boundary = cellToBoundary(cell.hex);
+      const ring = [...boundary, boundary[0]];
+      const path: BorderPath = {
+        points: ring.map(([pointLat, pointLng]) => [pointLat, pointLng, 0.0065] as [number, number, number]),
+        intensity: cell.affectedShare,
+        kind: "gps" as const,
+        tooltip: gpsInterferenceTooltip(cell),
+        gpsCell: cell,
+      };
+      return { ...cell, lat, lng, path };
+    }),
+    () => [],
+  ), [gpsInterference]);
+  const gpsInterferenceCenters = gpsInterferencePreparation.value;
   const gpsSelection = useMemo(() => selectViewportAdaptiveItems(gpsInterferenceCenters, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
@@ -1410,7 +1616,11 @@ export default function GodEyeGlobe({
     cap: renderProfile.caps.gpsInterference,
   }), [gpsInterferenceCenters, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.gpsInterference]);
   const gpsInterferencePaths = useMemo((): BorderPath[] => gpsSelection.selected.map((cell) => cell.path), [gpsSelection]);
-  const internetOutageMarkers = useMemo(() => buildInternetOutageMarkers(internetOutages), [internetOutages]);
+  const internetOutagePreparation = useMemo(() => guardLayerPreparation(
+    () => buildInternetOutageMarkers(internetOutages),
+    () => [],
+  ), [internetOutages]);
+  const internetOutageMarkers = internetOutagePreparation.value;
   const internetOutageSelection = useMemo(() => selectViewportAdaptiveItems(internetOutageMarkers, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
@@ -1418,19 +1628,27 @@ export default function GodEyeGlobe({
     cap: renderProfile.caps.internetOutages,
   }), [internetOutageMarkers, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.internetOutages]);
   const internetOutagePaths = useMemo(() => internetOutageReticlePaths(internetOutageSelection.selected), [internetOutageSelection]);
-  const gdeltNewsMarkers = useMemo(() => buildGdeltNewsMarkers(gdeltGeoNews).sort((a, b) =>
-    (GDELT_NEWS_PRECISION_RANK[b.coordinatePrecision] - GDELT_NEWS_PRECISION_RANK[a.coordinatePrecision])
-    || (b.articles.length - a.articles.length)
-    || b.latestSlotTime.localeCompare(a.latestSlotTime)
-    || a.key.localeCompare(b.key)
+  const gdeltNewsPreparation = useMemo(() => guardLayerPreparation(
+    () => buildGdeltNewsMarkers(gdeltGeoNews).sort((a, b) =>
+      (GDELT_NEWS_PRECISION_RANK[b.coordinatePrecision] - GDELT_NEWS_PRECISION_RANK[a.coordinatePrecision])
+      || (b.articles.length - a.articles.length)
+      || b.latestSlotTime.localeCompare(a.latestSlotTime)
+      || a.key.localeCompare(b.key)
+    ),
+    () => [],
   ), [gdeltGeoNews]);
+  const gdeltNewsMarkers = gdeltNewsPreparation.value;
   const gdeltNewsSelection = useMemo(() => selectViewportAdaptiveItems(gdeltNewsMarkers, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
     detailLevel,
     cap: renderProfile.caps.gdeltGeoNews,
   }), [gdeltNewsMarkers, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.gdeltGeoNews]);
-  const reliefwebMarkers = useMemo(() => buildReliefWebMarkers(reliefwebRecords), [reliefwebRecords]);
+  const reliefwebPreparation = useMemo(() => guardLayerPreparation(
+    () => buildReliefWebMarkers(reliefwebRecords),
+    () => [],
+  ), [reliefwebRecords]);
+  const reliefwebMarkers = reliefwebPreparation.value;
   const reliefwebSelection = useMemo(() => selectViewportAdaptiveItems(reliefwebMarkers, {
     focusLat: viewFocus.lat,
     focusLng: viewFocus.lng,
@@ -1478,7 +1696,11 @@ export default function GodEyeGlobe({
     detailLevel,
     cap: renderProfile.caps.launches,
   }), [launches, viewFocus.lat, viewFocus.lng, detailLevel, renderProfile.caps.launches]);
-  const signalArcSelection = useMemo(() => buildSignalArcs(events, theaters, selectedTheater, renderProfile.caps.signalArcs), [events, theaters, selectedTheater, renderProfile.caps.signalArcs]);
+  const signalArcPreparation = useMemo(() => guardLayerPreparation(
+    () => buildSignalArcs(events, theaters, selectedTheater, renderProfile.caps.signalArcs),
+    () => ({ arcs: [] as SignalArc[], candidateCount: 0 }),
+  ), [events, theaters, selectedTheater, renderProfile.caps.signalArcs]);
+  const signalArcSelection = signalArcPreparation.value;
   const signalArcs = signalArcSelection.arcs;
   const militaryRetention = retentionForLayer(layerFreshness, "aircraft");
   const civilRetention = retentionForLayer(layerFreshness, "civilAviation");
@@ -1498,39 +1720,53 @@ export default function GodEyeGlobe({
     const probe = document.createElement("canvas");
     const hasWebgl = Boolean(probe.getContext("webgl2") || probe.getContext("webgl"));
     if (!hasWebgl) {
-      onRenderFailure?.();
+      onRenderFailure?.(createGlobeRootFailure("webgl-unavailable"));
       return;
     }
 
-    const globe = new Globe(container, {
-      animateIn: false,
-      rendererConfig: {
-        antialias: qualityTierRef.current === "full" || qualityTierRef.current === "balanced",
-        alpha: false,
-        powerPreference: "high-performance",
-      },
-    })
-      .backgroundImageUrl(assetPath("/textures/night-sky.png"))
-      .showAtmosphere(true)
-      .atmosphereColor("#58c7ff")
-      .atmosphereAltitude(0.145)
-      .width(container.clientWidth)
-      .height(container.clientHeight)
-      .pointOfView(getInitialCameraRef.current?.() ?? { lat: 24, lng: 12, altitude: 2.25 });
+    let globe: GlobeInstance;
+    let renderer: ReturnType<GlobeInstance["renderer"]>;
+    try {
+      globe = new Globe(container, {
+        animateIn: false,
+        rendererConfig: {
+          antialias: qualityTierRef.current === "full" || qualityTierRef.current === "balanced",
+          alpha: false,
+          powerPreference: "high-performance",
+        },
+      })
+        .backgroundImageUrl(assetPath("/textures/night-sky.png"))
+        .showAtmosphere(true)
+        .atmosphereColor("#58c7ff")
+        .atmosphereAltitude(0.145)
+        .width(container.clientWidth)
+        .height(container.clientHeight)
+        .pointOfView(getInitialCameraRef.current?.() ?? { lat: 24, lng: 12, altitude: 2.25 });
 
-    if (visualMode === "satellite") {
-      globe
-        .globeTileEngineUrl((x, y, level) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${level}/${y}/${x}`)
-        .globeTileEngineMaxLevel(globeRenderQualityProfile(qualityTierRef.current, 0).satelliteTileMaxLevel);
+      if (visualMode === "satellite") {
+        globe
+          .globeTileEngineUrl((x, y, level) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${level}/${y}/${x}`)
+          .globeTileEngineMaxLevel(globeRenderQualityProfile(qualityTierRef.current, 0).satelliteTileMaxLevel);
+      }
+
+      renderer = globe.renderer();
+    } catch (error) {
+      console.error("Godseye globe root initialization failed", error);
+      onRenderFailure?.(createGlobeRootFailure("initialization-error", error));
+      return;
     }
 
     globeRef.current = globe;
 
-    const renderer = globe.renderer();
     renderer.toneMapping = ACESFilmicToneMapping;
     renderer.toneMappingExposure = visualMode === "satellite" ? 0.84 : 0.92;
     renderer.outputColorSpace = SRGBColorSpace;
     renderer.setPixelRatio(resolveAdaptivePixelRatio(window.devicePixelRatio || 1, globe.pointOfView().altitude ?? 2.2, qualityTierRef.current));
+    const handleWebglContextLost = (event: Event) => {
+      event.preventDefault();
+      onRenderFailure?.(createGlobeRootFailure("runtime-error", new Error("WebGL context lost by the browser or GPU driver")));
+    };
+    renderer.domElement.addEventListener("webglcontextlost", handleWebglContextLost);
 
     if (visualMode === "satellite") {
       for (const light of globe.lights()) {
@@ -1707,20 +1943,47 @@ export default function GodEyeGlobe({
       }
 
       frameBudgetRef.current = new FrameBudgetController({ initialTier: deviceQualityTier });
+      renderer.info.autoReset = false;
+      renderer.info.reset();
+      const rendererInfoProjector = createRendererInfoProjector();
+      const framePerformanceMonitor = new FrameWindowMonitor();
+      performanceTelemetryRef.current = primeRendererInfoTelemetry(renderer, rendererInfoProjector);
+      const browserMemoryProbe = () => projectBrowserMemory((performance as { memory?: { usedJSHeapSize?: unknown; totalJSHeapSize?: unknown; jsHeapSizeLimit?: unknown } }).memory);
       let frame = 0;
       let previousFrameTime: number | null = null;
       let publishedWindows = 0;
       const animate = (frameTime: number) => {
         const now = performance.now();
         if (previousFrameTime !== null) {
-          const transition = frameBudgetRef.current?.sample(frameTime - previousFrameTime);
+          const frameDurationMs = frameTime - previousFrameTime;
+          const transition = frameBudgetRef.current?.sample(frameDurationMs);
           if (transition) setRuntimeQualityTier((current) => current === transition.tier ? current : transition.tier);
+          const monitorBeforeSample = framePerformanceMonitor.snapshot();
+          const frameWindow = framePerformanceMonitor.sample(frameDurationMs);
+          if (monitorBeforeSample.warmupRemaining > 0 && framePerformanceMonitor.snapshot().warmupRemaining === 0) {
+            // Renderer counters must cover exactly the post-warmup measurement windows they are
+            // displayed beside. Re-prime the monotonic frame baseline and reset interval counters
+            // at the warmup boundary; otherwise the first window would silently include warmup work.
+            rendererInfoProjector.prime(rendererInfoInputFrom(renderer));
+            renderer.info.reset();
+          }
+          if (performanceTelemetryRef.current) {
+            performanceTelemetryRef.current = sampleRendererInfoTelemetry(
+              renderer,
+              performanceTelemetryRef.current,
+              rendererInfoProjector,
+              framePerformanceMonitor.snapshot(),
+              frameWindow,
+              browserMemoryProbe,
+            );
+          }
         }
         previousFrameTime = frameTime;
         const completedWindows = frameBudgetRef.current?.snapshot().windowsCompleted ?? 0;
         if (completedWindows !== publishedWindows) {
           publishedWindows = completedWindows;
           setFrameWindowsCompleted((current) => current === completedWindows ? current : completedWindows);
+          setPerformanceWindowSequence((current) => current + 1);
         }
         if (cloudsRef.current) {
           cloudsRef.current.rotation.y += reducedEffectsRef.current || qualityTierRef.current === "minimal" ? 0 : 0.000115;
@@ -1778,6 +2041,8 @@ export default function GodEyeGlobe({
       bloomPassRef.current = null;
       earthTexturesRef.current = [];
       frameBudgetRef.current = null;
+      performanceTelemetryRef.current = null;
+      renderer.domElement.removeEventListener("webglcontextlost", handleWebglContextLost);
       globe._destructor?.();
       globeRef.current = null;
     };
@@ -1918,8 +2183,9 @@ export default function GodEyeGlobe({
 
   // Density heatmap updates independently of markers, paths, and transport layers.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "incidentDensity", registryLayerId: "incidentDensity", label: "Incident density heatmap", primitive: "heatmap" }, "heatmapsData", "heatmapsData");
 
     if (layers.density && events.length > 1) {
       globe
@@ -1948,14 +2214,15 @@ export default function GodEyeGlobe({
       globe.heatmapsData([]);
     }
 
-  }, [events, layers.density, playbackFrame, transitionMs, pointColor, visualMode]);
+  }, [events, layers.density, playbackFrame, transitionMs, pointColor, visualMode, guardedGlobeForLayer]);
 
   // Country/admin-0 choropleth. The registry contract fixes altitude/side color so cap color is the
   // only data encoding. This uses the sole globe.gl polygons layer intentionally; when disabled the
   // data array is emptied rather than hiding geometry through transparent materials.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "countryChoropleth", registryLayerId: "countryChoropleth", label: "Country evidence choropleth", primitive: "polygons" }, "polygonsData", "polygonsData");
     if (!layers.countryChoropleth || !countryChoropleth) {
       globe.polygonsData([]);
       return;
@@ -1995,7 +2262,7 @@ export default function GodEyeGlobe({
         const datum = polygon as typeof countryChoropleth.polygons[number];
         onCountryChoroplethInspect(datum.summary);
       });
-  }, [layers.countryChoropleth, countryChoropleth, renderProfile.polygonCapCurvatureResolution, reducedMotion, reducedEffects, playbackFrame, onCountryChoroplethInspect, visualMode]);
+  }, [layers.countryChoropleth, countryChoropleth, renderProfile.polygonCapCurvatureResolution, reducedMotion, reducedEffects, playbackFrame, onCountryChoroplethInspect, visualMode, guardedGlobeForLayer]);
 
   // Borders and vector projections use adaptive resolution without cross-layer playback churn.
   //
@@ -2011,8 +2278,9 @@ export default function GodEyeGlobe({
   // does not change path membership costs zero geometry work.
   const pathsAppliedRef = useRef<{ globe: GlobeInstance; paths: BorderPath[]; resolution: number; transition: number; freshnessEpoch: number; gpsRetention: RetentionKind | null; internetOutageRetention: RetentionKind | null } | null>(null);
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "sharedPaths", registryLayerId: null, label: "Shared paths primitive batch", primitive: "paths", sharedFailureDomain: true }, "pathsData", "pathsData");
 
     const freshnessEpoch = Number.isFinite(freshnessNowMs) ? Math.floor(freshnessNowMs / 900_000) : 0;
     const activePaths = [
@@ -2092,12 +2360,13 @@ export default function GodEyeGlobe({
       globe.pathsData([]);
     }
 
-  }, [layers.borders, layers.aircraft, layers.civilAviation, layers.maritime, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.environmental, borderPaths, aircraftTracks, civilAircraftTracks, vesselTracks, gpsInterferencePaths, internetOutagePaths, incidentUncertaintyPaths, gdeltReferencePaths, reliefwebReferencePaths, naturalCautionPaths, renderProfile.pathResolution, transitionMs, visualMode, freshnessNowMs, gpsRetention, internetOutageRetention]);
+  }, [layers.borders, layers.aircraft, layers.civilAviation, layers.maritime, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.environmental, borderPaths, aircraftTracks, civilAircraftTracks, vesselTracks, gpsInterferencePaths, internetOutagePaths, incidentUncertaintyPaths, gdeltReferencePaths, reliefwebReferencePaths, naturalCautionPaths, renderProfile.pathResolution, transitionMs, visualMode, freshnessNowMs, gpsRetention, internetOutageRetention, guardedGlobeForLayer]);
 
   // Alert rings are independently capped and can be slowed or made static by the frame budget.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "attentionRings", registryLayerId: "attentionRings", label: "Incident attention rings", primitive: "rings" }, "ringsData", "ringsData");
 
     if (layers.beacons) {
       globe
@@ -2133,12 +2402,13 @@ export default function GodEyeGlobe({
       globe.ringsData([]);
     }
 
-  }, [layers.beacons, ringBeaconEvents, selectedEvent, reducedMotion, reducedEffects, renderProfile.ringAnimation, renderProfile.ringResolution, visualMode]);
+  }, [layers.beacons, ringBeaconEvents, selectedEvent, reducedMotion, reducedEffects, renderProfile.ringAnimation, renderProfile.ringResolution, visualMode, guardedGlobeForLayer]);
 
   // Signal arcs update independently of point and ring layers.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "signalArcs", registryLayerId: "signalArcs", label: "Temporal incident-sequence arcs", primitive: "arcs" }, "arcsData", "arcsData");
 
     if (layers.signals) {
       globe
@@ -2171,7 +2441,7 @@ export default function GodEyeGlobe({
       globe.arcsData([]);
     }
 
-  }, [layers.signals, signalArcs, renderProfile.arcCurveResolution, renderProfile.arcCircularResolution, renderProfile.animateArcs, reducedMotion, reducedEffects, transitionMs, visualMode]);
+  }, [layers.signals, signalArcs, renderProfile.arcCurveResolution, renderProfile.arcCircularResolution, renderProfile.animateArcs, reducedMotion, reducedEffects, transitionMs, visualMode, guardedGlobeForLayer]);
 
   // Theater label density selection is hoisted out of the layer effect so omission accounting
   // describes exactly the same records the layer renders.
@@ -2197,8 +2467,9 @@ export default function GodEyeGlobe({
 
   // Theater labels are density capped independently of incident points.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "theaterLabels", registryLayerId: "theaterLabels", label: "Theater labels", primitive: "labels" }, "labelsData", "labelsData");
 
     if (layers.theaterLabels) {
       globe
@@ -2222,15 +2493,16 @@ export default function GodEyeGlobe({
       globe.labelsData([]);
     }
 
-  }, [layers.theaterLabels, theaterLabelSelection, selectedTheater, renderProfile.labelResolution, transitionMs, onTheaterSelect, visualMode]);
+  }, [layers.theaterLabels, theaterLabelSelection, selectedTheater, renderProfile.labelResolution, transitionMs, onTheaterSelect, visualMode, guardedGlobeForLayer]);
 
   // Incident and auxiliary point meshes remain individually inspectable. Satellites are deliberately
   // absent here: they re-propagate on the orbital cadence, and keeping them in this layer would force
   // every incident cylinder through a digest cycle each tick. They render in the particle layer
   // instead, where a position refresh is one small buffer rebake rather than mesh churn.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "sharedPoints", registryLayerId: null, label: "Shared inspectable points primitive batch", primitive: "points", sharedFailureDomain: true }, "pointsData", "pointsData");
 
     globe
       .pointsData([
@@ -2284,7 +2556,7 @@ export default function GodEyeGlobe({
       .pointLabel((point) => globeObjectTooltip(point as GlobePointObject))
       .onPointClick(handlePointObjectClick);
 
-  }, [interactiveIncidentGlyphs, layers.orbitalAssets, layers.environmental, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, launchSelection, naturalSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, selectedEvent, playbackFrame, detailLevel, renderProfile.pointResolution, transitionMs, pointColor, globeObjectTooltip, handlePointObjectClick, visualMode, freshnessNowMs, orbitalRetention, internetOutageRetention, gdeltRetention, reliefwebRetention, environmentalRetention]);
+  }, [interactiveIncidentGlyphs, layers.orbitalAssets, layers.environmental, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, launchSelection, naturalSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, selectedEvent, playbackFrame, detailLevel, renderProfile.pointResolution, transitionMs, pointColor, globeObjectTooltip, handlePointObjectClick, visualMode, freshnessNowMs, orbitalRetention, internetOutageRetention, gdeltRetention, reliefwebRetention, environmentalRetention, guardedGlobeForLayer]);
 
   // Particle groups are memoized per source selection: globe.gl digests the particles layer by
   // group-object identity, so the transport groups below survive every orbital propagation tick
@@ -2363,8 +2635,9 @@ export default function GodEyeGlobe({
   // retaining indexed per-contact clicks. No cleanup clears the data on re-runs; the digest
   // already removes stale groups, and the layer dies with the globe instance on remount.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "sharedParticles", registryLayerId: null, label: "Shared transport/orbital particles primitive batch", primitive: "particles", sharedFailureDomain: true }, "particlesData", "particlesData");
     globe
       .particlesData(particleGroups)
       .particlesList((group) => group as GlobePointObject[])
@@ -2376,12 +2649,13 @@ export default function GodEyeGlobe({
       .particlesTexture((group) => particleTexture((group as { particleColor: string }).particleColor))
       .particleLabel((point) => globeObjectTooltip(point as GlobePointObject))
       .onParticleClick(handlePointObjectClick);
-  }, [particleGroups, particleTexture, globeObjectTooltip, handlePointObjectClick, visualMode]);
+  }, [particleGroups, particleTexture, globeObjectTooltip, handlePointObjectClick, visualMode, guardedGlobeForLayer]);
 
   // HTML alert beacons update only when beacon state or selection changes.
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) return;
+    const globeInstance = globeRef.current;
+    if (!globeInstance) return;
+    const globe = guardedGlobeForLayer(globeInstance, { layerId: "htmlIncidentBadges", registryLayerId: "htmlIncidentBadges", label: "HTML exact counts and alert badges", primitive: "html" }, "htmlElementsData", "htmlElementsData");
 
     const htmlObjects: GlobeHtmlObject[] = [
       ...(layers.beacons ? htmlAlertEvents.map((event) => ({ htmlKind: "alert" as const, event })) : []),
@@ -2432,41 +2706,89 @@ export default function GodEyeGlobe({
     } else {
       globe.htmlElementsData([]);
     }
-  }, [layers.beacons, htmlAlertEvents, renderedIncidentClusters, selectedPopulationEvent, playbackFrame, selectedEvent, transitionMs, onEventSelect, handleIncidentClusterActivate, visualMode]);
+  }, [layers.beacons, htmlAlertEvents, renderedIncidentClusters, selectedPopulationEvent, playbackFrame, selectedEvent, transitionMs, onEventSelect, handleIncidentClusterActivate, visualMode, guardedGlobeForLayer]);
+
+  const preparationLayerErrors = useMemo(() => {
+    const errors: GodEyeLayerErrorState[] = [];
+    const add = (
+      preparation: { error: unknown | null },
+      input: Omit<LayerErrorInput, "error" | "stage" | "deactivated" | "recovery">,
+    ) => {
+      if (preparation.error === null) return;
+      errors.push(createLayerErrorState({
+        ...input,
+        stage: "data-preparation",
+        error: preparation.error,
+        deactivated: true,
+      }));
+    };
+    add(borderPathsPreparation, { layerId: "countryBorders", registryLayerId: "countryBorders", label: "Reference country borders", primitive: "paths" });
+    add(incidentClusterPreparation, { layerId: "incidents", registryLayerId: "incidentPoints", label: "Incident aggregation model", primitive: "points" });
+    add(incidentGlyphPreparation, { layerId: "incidents", registryLayerId: "incidentPoints", label: "Incident glyph frame", primitive: "points" });
+    add(incidentUncertaintyPreparation, { layerId: "incidentUncertainty", registryLayerId: "incidentUncertainty", label: "Incident spatial uncertainty geometry", primitive: "paths" });
+    add(militaryTransportPreparation, { layerId: "militaryAircraft", registryLayerId: "transportContacts", label: "Military aviation freshness/position preparation", primitive: "particles" });
+    add(civilTransportPreparation, { layerId: "civilAircraft", registryLayerId: "transportContacts", label: "Civil aviation freshness/position preparation", primitive: "particles" });
+    add(vesselTransportPreparation, { layerId: "vessels", registryLayerId: "transportContacts", label: "Maritime freshness/position preparation", primitive: "particles" });
+    add(gpsInterferencePreparation, { layerId: "gpsInterference", registryLayerId: "measurementReferences", label: "GPS interference geometry preparation", primitive: "paths" });
+    add(internetOutagePreparation, { layerId: "internetOutages", registryLayerId: "measurementReferences", label: "Internet outage marker preparation", primitive: "points" });
+    add(gdeltNewsPreparation, { layerId: "gdeltGeoNews", registryLayerId: "measurementReferences", label: "GDELT geographic marker preparation", primitive: "points" });
+    add(reliefwebPreparation, { layerId: "reliefwebHumanitarian", registryLayerId: "measurementReferences", label: "ReliefWeb marker preparation", primitive: "points" });
+    add(signalArcPreparation, { layerId: "signalArcs", registryLayerId: "signalArcs", label: "Temporal incident-sequence arc preparation", primitive: "arcs" });
+    return errors;
+  }, [
+    borderPathsPreparation,
+    incidentClusterPreparation,
+    incidentGlyphPreparation,
+    incidentUncertaintyPreparation,
+    militaryTransportPreparation,
+    civilTransportPreparation,
+    vesselTransportPreparation,
+    gpsInterferencePreparation,
+    internetOutagePreparation,
+    gdeltNewsPreparation,
+    reliefwebPreparation,
+    signalArcPreparation,
+  ]);
+  const layerErrors = useMemo(
+    () => mergeLayerErrorCollections(externalLayerErrors, preparationLayerErrors, applicationLayerErrors),
+    [externalLayerErrors, preparationLayerErrors, applicationLayerErrors],
+  );
+  const layerErrorIsolation = useMemo(() => summarizeLayerErrorIsolation(layerErrors), [layerErrors]);
 
   // Publish exact adaptive-render accounting outside React playback state; rendering caps never alter export/filter state.
   useEffect(() => {
     if (!onRenderStatus) return;
     // Accounts describe the adaptive pipeline per layer; the layer-enabled flag separates
     // operator toggles from adaptive culling so summaries never claim off-screen objects.
+    const errorFor = (...layerIds: string[]) => layerErrors.find((error) => layerIds.includes(error.layerId)) ?? null;
     const accounts = {
-      incidents: accountWithLayerEnabled(incidentRenderLedger, true),
-      incidentUncertainty: accountWithLayerEnabled(incidentUncertaintySelection.account, true),
-      countryChoropleth: accountWithLayerEnabled({
+      incidents: accountWithLayerIsolation(incidentRenderLedger, true, errorFor("incidents", "sharedPoints")),
+      incidentUncertainty: accountWithLayerIsolation(incidentUncertaintySelection.account, true, errorFor("incidentUncertainty", "sharedPaths")),
+      countryChoropleth: accountWithLayerIsolation({
         total: countryChoropleth?.totals.boundaryFeatureCount ?? 0,
         rendered: layers.countryChoropleth && countryChoropleth ? countryChoropleth.totals.validBoundaryFeatureCount : 0,
         omitted: Math.max(0, (countryChoropleth?.totals.boundaryFeatureCount ?? 0) - (layers.countryChoropleth && countryChoropleth ? countryChoropleth.totals.validBoundaryFeatureCount : 0)),
         cap: countryChoropleth?.totals.boundaryFeatureCount ?? 0,
-      }, layers.countryChoropleth),
-      militaryAircraft: accountWithLayerEnabled(transportRenderAccount(militarySelection, militaryAircraft.length, militaryTransport.entries), layers.aircraft),
-      civilAircraft: accountWithLayerEnabled(transportRenderAccount(civilAircraftSelection, aircraft.length, civilTransport.entries), layers.civilAviation),
-      vessels: accountWithLayerEnabled(transportRenderAccount(vesselSelection, vessels.length, vesselTransport.entries), layers.maritime),
-      satellites: accountWithLayerEnabled({
+      }, layers.countryChoropleth, errorFor("countryChoropleth")),
+      militaryAircraft: accountWithLayerIsolation(transportRenderAccount(militarySelection, militaryAircraft.length, militaryTransport.entries), layers.aircraft, errorFor("militaryAircraft", "sharedParticles")),
+      civilAircraft: accountWithLayerIsolation(transportRenderAccount(civilAircraftSelection, aircraft.length, civilTransport.entries), layers.civilAviation, errorFor("civilAircraft", "sharedParticles")),
+      vessels: accountWithLayerIsolation(transportRenderAccount(vesselSelection, vessels.length, vesselTransport.entries), layers.maritime, errorFor("vessels", "sharedParticles")),
+      satellites: accountWithLayerIsolation({
         ...accountFromSelection(satelliteSelection),
         total: satellites.length,
         omitted: Math.max(0, satellites.length - satelliteSelection.sourceRendered),
         integrityDropped: satelliteIntegrityDropped,
-      }, layers.orbitalAssets),
-      launches: accountWithLayerEnabled(accountFromSelection(launchSelection), layers.orbitalAssets),
-      naturalEvents: accountWithLayerEnabled(accountFromSelection(naturalSelection), layers.environmental),
-      gpsInterference: accountWithLayerEnabled(accountFromSelection(gpsSelection), layers.gpsInterference),
-      internetOutages: accountWithLayerEnabled(accountFromSelection(internetOutageSelection), layers.internetOutages),
-      gdeltGeoNews: accountWithLayerEnabled(accountFromSelection(gdeltNewsSelection), layers.gdeltGeoNews),
-      reliefwebHumanitarian: accountWithLayerEnabled(accountFromSelection(reliefwebSelection), layers.reliefwebHumanitarian),
-      ringBeacons: accountWithLayerEnabled(accountForCappedLayer(ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons), layers.beacons),
-      htmlAlertMarkers: accountWithLayerEnabled(accountForCappedLayer(alertCandidates.length, htmlAlertEvents.length, renderProfile.caps.htmlAlertMarkers), layers.beacons),
-      theaterLabels: accountWithLayerEnabled(accountForCappedLayer(theaterLabelSelection.total, theaterLabelSelection.labelTheaters.length, renderProfile.caps.theaterLabels), layers.theaterLabels),
-      signalArcs: accountWithLayerEnabled(accountForCappedLayer(signalArcSelection.candidateCount, signalArcs.length, renderProfile.caps.signalArcs), layers.signals),
+      }, layers.orbitalAssets, errorFor("sharedParticles")),
+      launches: accountWithLayerIsolation(accountFromSelection(launchSelection), layers.orbitalAssets, errorFor("sharedPoints")),
+      naturalEvents: accountWithLayerIsolation(accountFromSelection(naturalSelection), layers.environmental, errorFor("sharedPoints")),
+      gpsInterference: accountWithLayerIsolation(accountFromSelection(gpsSelection), layers.gpsInterference, errorFor("gpsInterference", "sharedPaths")),
+      internetOutages: accountWithLayerIsolation(accountFromSelection(internetOutageSelection), layers.internetOutages, errorFor("internetOutages", "sharedPaths", "sharedPoints")),
+      gdeltGeoNews: accountWithLayerIsolation(accountFromSelection(gdeltNewsSelection), layers.gdeltGeoNews, errorFor("gdeltGeoNews", "sharedPaths", "sharedPoints")),
+      reliefwebHumanitarian: accountWithLayerIsolation(accountFromSelection(reliefwebSelection), layers.reliefwebHumanitarian, errorFor("reliefwebHumanitarian", "sharedPaths", "sharedPoints")),
+      ringBeacons: accountWithLayerIsolation(accountForCappedLayer(ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons), layers.beacons, errorFor("attentionRings")),
+      htmlAlertMarkers: accountWithLayerIsolation(accountForCappedLayer(alertCandidates.length, htmlAlertEvents.length, renderProfile.caps.htmlAlertMarkers), layers.beacons, errorFor("htmlIncidentBadges")),
+      theaterLabels: accountWithLayerIsolation(accountForCappedLayer(theaterLabelSelection.total, theaterLabelSelection.labelTheaters.length, renderProfile.caps.theaterLabels), layers.theaterLabels, errorFor("theaterLabels")),
+      signalArcs: accountWithLayerIsolation(accountForCappedLayer(signalArcSelection.candidateCount, signalArcs.length, renderProfile.caps.signalArcs), layers.signals, errorFor("signalArcs")),
     };
     const totals = summarizeRenderAccounts(accounts);
     const frame = frameBudgetRef.current?.snapshot();
@@ -2483,8 +2805,11 @@ export default function GodEyeGlobe({
       batchingLabel: "transport contacts and orbital assets batched as GPU point sprites; dense incidents use deterministic H3 count glyphs before adaptive culling",
       accounts,
       ...totals,
+      performance: performanceTelemetryRef.current,
+      layerErrors,
+      layerErrorSummary: layerErrorIsolation,
     });
-  }, [onRenderStatus, incidentRenderLedger, incidentUncertaintySelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, layers.countryChoropleth, countryChoropleth, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted]);
+  }, [onRenderStatus, incidentRenderLedger, incidentUncertaintySelection, militarySelection, civilAircraftSelection, vesselSelection, satelliteSelection, launchSelection, naturalSelection, gpsSelection, internetOutageSelection, gdeltNewsSelection, reliefwebSelection, militaryTransport.entries, civilTransport.entries, vesselTransport.entries, militaryAircraft.length, aircraft.length, vessels.length, satellites.length, satelliteIntegrityDropped, ringBeaconCandidates.length, ringBeaconEvents.length, renderProfile.caps.ringBeacons, renderProfile.caps.htmlAlertMarkers, renderProfile.caps.theaterLabels, renderProfile.caps.signalArcs, alertCandidates.length, htmlAlertEvents.length, theaterLabelSelection, signalArcSelection.candidateCount, signalArcs.length, layers.aircraft, layers.civilAviation, layers.maritime, layers.orbitalAssets, layers.environmental, layers.gpsInterference, layers.internetOutages, layers.gdeltGeoNews, layers.reliefwebHumanitarian, layers.beacons, layers.theaterLabels, layers.signals, layers.countryChoropleth, countryChoropleth, qualityTier, runtimeQualityTier, detailLevel, reducedEffects, viewFocus.altitude, deviceQualityTier, frameWindowsCompleted, layerErrors, layerErrorIsolation, performanceWindowSequence]);
 
   // Deterministic quality application: high-DPI budget, bloom, texture filtering, and satellite tile ceilings.
   useEffect(() => {

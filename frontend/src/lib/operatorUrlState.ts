@@ -92,6 +92,8 @@ export interface OperatorUrlState {
   refreshPaused: boolean;
   panels: OperatorPanelUrlState;
   playback: OperatorPlaybackUrlState;
+  /** Operator performance observability HUD visibility. Default off; persisted only when explicitly enabled. */
+  performanceHud: boolean;
   /** Optional camera center. Absence means "no fixed camera constraint", not a fabricated default. */
   camera: OperatorCameraUrlState | null;
 }
@@ -146,6 +148,7 @@ export function createDefaultOperatorUrlState(): OperatorUrlState {
       resolutionPreference: "auto",
       trailHours: 168,
     },
+    performanceHud: false,
     camera: null,
   };
 }
@@ -318,6 +321,7 @@ export function encodeOperatorUrlState(input: OperatorUrlState): string | null {
   if (selectedEventId) wire.ev = selectedEventId;
 
   if (input.refreshPaused === true) wire.rp = 1;
+  if (input.performanceHud === true) wire.ph = 1;
 
   const panels = { ...defaults.panels, ...input.panels };
   const panelMask = (panels.theater ? 1 : 0) | (panels.incident ? 2 : 0) | (panels.source ? 4 : 0);
@@ -397,6 +401,7 @@ function decodeWireState(wire: Record<string, unknown>): OperatorUrlState {
   if (eventId) state.selectedEventId = eventId;
 
   if (wire.rp === 1) state.refreshPaused = true;
+  if (wire.ph === 1) state.performanceHud = true;
 
   const panelMask = wire.pn === undefined ? null : integerInRange(wire.pn, 0, 7);
   if (panelMask !== null) {

@@ -9,6 +9,7 @@ import type { OsintNaturalEvent } from "@/types/conflict";
 import { AlertTriangle } from "lucide-react";
 import { buildIncidentClusterModel, incidentGlyphFrameForResolution, type IncidentCluster } from "@/lib/incidentClustering";
 import type { CountryChoroplethModel } from "@/lib/countryChoropleth";
+import { globeFallbackCopy, type GlobeRootFailure } from "@/lib/layerErrorIsolation";
 
 interface GlobeFallbackProps {
   events: ConflictEvent[];
@@ -20,6 +21,8 @@ interface GlobeFallbackProps {
   onEventSelect: (event: ConflictEvent) => void;
   onIncidentClusterInspect: (cluster: IncidentCluster) => void;
   countryChoropleth?: CountryChoroplethModel | null;
+  /** Truthful root failure that caused the fallback; null means WebGL was simply unavailable. */
+  failure?: GlobeRootFailure | null;
 }
 
 function projectX(lng: number) {
@@ -30,7 +33,8 @@ function projectY(lat: number) {
   return ((90 - lat) / 180) * 100;
 }
 
-export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, nowMs = null, onEventSelect, onIncidentClusterInspect, countryChoropleth = null }: GlobeFallbackProps) {
+export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvents, selectedEvent, nowMs = null, onEventSelect, onIncidentClusterInspect, countryChoropleth = null, failure = null }: GlobeFallbackProps) {
+  const fallbackCopy = globeFallbackCopy(failure);
   const incidentModel = useMemo(() => buildIncidentClusterModel(events), [events]);
   const incidentFrame = useMemo(() => incidentGlyphFrameForResolution(incidentModel, 2), [incidentModel]);
   const fallbackGlyphCap = 140;
@@ -50,9 +54,9 @@ export function GlobeFallback({ events, theaters, militaryAircraft, naturalEvent
         <div className="godseye-panel flex items-center gap-3 px-4 py-3">
           <AlertTriangle className="h-5 w-5 text-amber-300" />
           <div>
-            <h1 className="text-sm font-semibold uppercase tracking-[0.18em] text-amber-100">Non-WebGL operations view</h1>
+            <h1 className="text-sm font-semibold uppercase tracking-[0.18em] text-amber-100">{fallbackCopy.title}</h1>
             <p className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-white/42">
-              GPU globe unavailable. Reporting remains accessible through the projected incident lattice. {transport.summary.withheldExpired > 0 ? `${transport.summary.withheldExpired} expired military positions withheld; ` : ""}{transport.summary.stale > 0 ? `${transport.summary.stale} stale last-known positions muted; ` : ""}freshness and spatial-precision semantics preserved; exact-count H3 r2 aggregation active
+              {fallbackCopy.eyebrow}. {fallbackCopy.detail} Reporting remains accessible through the projected incident lattice. {transport.summary.withheldExpired > 0 ? `${transport.summary.withheldExpired} expired military positions withheld; ` : ""}{transport.summary.stale > 0 ? `${transport.summary.stale} stale last-known positions muted; ` : ""}freshness and spatial-precision semantics preserved; exact-count H3 r2 aggregation active
             </p>
           </div>
         </div>
