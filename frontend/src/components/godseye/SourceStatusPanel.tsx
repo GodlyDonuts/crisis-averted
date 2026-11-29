@@ -9,6 +9,7 @@ import type { GlobeRenderStatusStore } from "@/lib/globeRendering";
 import type { OsintChunkDomain, OsintSnapshotRuntime } from "@/lib/osintSnapshotChunks";
 import { formatAgeCompact } from "@/lib/freshness";
 import type { LayerFreshnessStatusMap } from "@/lib/snapshotFreshness";
+import { cacheAgeAtMs, formatExactAgeMs, type IntelligenceContinuityClassification } from "@/lib/intelligenceContinuity";
 
 interface SourceStatusPanelProps {
   snapshot: OsintSnapshot;
@@ -18,6 +19,10 @@ interface SourceStatusPanelProps {
   lastUpdated: number | null;
   correlation?: IncidentCorrelationStats | null;
   layerFreshness?: LayerFreshnessStatusMap | null;
+  continuity?: IntelligenceContinuityClassification | null;
+  continuityNowMs?: number | null;
+  onRetrySnapshot?: () => void;
+  onCancelSnapshotRetry?: () => void;
   renderStatusStore: GlobeRenderStatusStore;
   reducedEffects: boolean;
   onReducedEffectsChange: (enabled: boolean) => void;
@@ -108,7 +113,7 @@ function Row({ label, value, warn = false }: { label: string; value: string; war
   );
 }
 
-export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, conflictError, lastUpdated, correlation, layerFreshness = null, renderStatusStore, reducedEffects, onReducedEffectsChange, onClose }: SourceStatusPanelProps) {
+export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, conflictError, lastUpdated, correlation, layerFreshness = null, continuity = null, continuityNowMs = null, onRetrySnapshot, onCancelSnapshotRetry, renderStatusStore, reducedEffects, onReducedEffectsChange, onClose }: SourceStatusPanelProps) {
   const renderStatus = useGlobeRenderStatus(renderStatusStore);
   const layerText = (key: keyof LayerFreshnessStatusMap, fallback: string): { value: string; warn: boolean } => {
     const status = layerFreshness?.[key];
@@ -166,6 +171,10 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
   const accessValue = governance
     ? `${governance.summary.keyedSourceCount} credential-capable · ${governance.summary.staleOrPreservedCollectionCount} stale/preserved collections`
     : "ledger unavailable";
+  const cache = snapshotRuntime?.cache ?? null;
+  const continuityNow = continuityNowMs ?? snapshotRuntime?.lastCompletedAt ?? snapshotRuntime?.lastCheckedAt ?? 0;
+  const exactCacheAge = cache ? cacheAgeAtMs(cache, continuityNow) : null;
+  const retryStatus = snapshotRuntime?.retry ?? null;
   return (
     <aside className="godseye-panel godseye-scrollbar pointer-events-auto absolute right-4 top-[4.5rem] z-50 hidden max-h-[calc(100vh-5.5rem)] w-[360px] overflow-y-auto xl:block">
       <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
@@ -182,7 +191,14 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
       </div>
 
       <div className="px-2 py-2">
-        <Row label="Conflict feeds" value={conflictSource === "live" ? `Live · ${lastUpdated ? formatRelativeTime(lastUpdated) : "syncing"}` : "Cached fallback"} warn={conflictSource !== "live"} />
+        {continuity ? <Row label="Continuity mode" value={`${continuity.label} · read-only`} warn={continuity.mode !== "live-current"} /> : null}
+        <Row label="Conflict feeds" value={conflictSource === "live" ? `Live · ${lastUpdated ? formatRelativeTime(lastUpdated) : "syncing"}` : "Retained/fallback rows"} warn={conflictSource !== "live"} />
+        {cache?.publicationSha256 ? (
+          <>
+            <Row label="Offline cache age" value={`${exactCacheAge === null ? "unknown" : formatExactAgeMs(exactCacheAge)} · ${cache.freshness}`} warn={cache.freshness !== "fresh" || continuity?.mode === "cached-offline"} />
+            <Row label="Offline cache origin" value={`IndexedDB ${cache.integrityValidated && cache.checksumValidated ? "hash+checksum validated" : "validation incomplete"} · ${cache.used ? "bytes in use" : "ready"}`} warn={!cache.integrityValidated} />
+          </>
+        ) : <Row label="Offline cache" value={cache?.status === "checking" ? "checking IndexedDB" : cache?.status === "unavailable" ? "IndexedDB unavailable" : "no validated generation"} warn={cache?.status !== "checking"} />}
         <Row label="Snapshot age" value={snapshotAge} />
         <Row label="Military aircraft" value={layerText("aircraft", chunkValue("transport-aviation", String(snapshot.militaryAircraft.length)).value).value} warn={layerText("aircraft", "").warn || chunkValue("transport-aviation", "").warn} />
         <Row label="Civil aviation tracks" value={layerText("civilAviation", chunkValue("transport-aviation", `${snapshot.aircraft.length} · newest ${newestAge(snapshot.aircraft.map((item) => item.lastContact))}`).value).value} warn={layerText("civilAviation", "").warn || chunkValue("transport-aviation", "").warn} />
@@ -231,6 +247,41 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
         <Row label="License/provenance audit" value={governanceValue} warn={!governance || governance.summary.unknownLicenseCount > 0 || governance.summary.highRiskSourceCount > 0} />
         <Row label="Access/staleness modes" value={accessValue} warn={!governance || governance.summary.staleOrPreservedCollectionCount > 0} />
       </div>
+
+      {continuity || cache?.publicationSha256 ? (
+        <div className="border-t border-white/8 px-4 py-3">
+          <div className="flex items-center justify-between gap-3 font-mono text-[10px] uppercase tracking-[0.18em] text-white/34">
+            <span>Offline continuity · read-only</span>
+            <span className={continuity?.mode === "live-current" ? "text-emerald-100/58" : "text-amber-100/64"}>{continuity?.shortLabel ?? "cache"}</span>
+          </div>
+          {continuity ? <p className="mt-2 text-[11px] leading-relaxed text-white/54">{continuity.summary}. {continuity.liveActionNote}</p> : null}
+          {cache?.publicationSha256 ? (
+            <div className="mt-2 space-y-1 font-mono text-[9px] uppercase leading-relaxed tracking-[0.08em] text-white/38">
+              <div>exact age {exactCacheAge === null ? "unknown" : formatExactAgeMs(exactCacheAge)} as of {new Date(continuityNow).toISOString()}</div>
+              <div>activated {cache.activatedAtMs ? new Date(cache.activatedAtMs).toISOString() : "unknown"} · snapshot {cache.snapshotGeneratedAt ?? "unknown"}</div>
+              <div className="break-all">publication {cache.publicationSha256}</div>
+              <div>{cache.artifactCount} artifacts · {Math.round(cache.bytes / 1024)} KB used / {Math.round(cache.maxBytes / (1024 * 1024))} MB budget · ≤{cache.maxArtifactBytes ? Math.round(cache.maxArtifactBytes / (1024 * 1024)) : "?"} MB/artifact · {cache.generationCount}/{cache.maxGenerations} generations</div>
+              <div>fresh until {cache.freshUntilMs ? new Date(cache.freshUntilMs).toISOString() : "unknown"} · expires {cache.expiresAtMs ? new Date(cache.expiresAtMs).toISOString() : "unknown"}</div>
+              <div>schema {cache.schemaVersion} · migration {cache.migration.performed ? "performed" : "not needed"} · eviction {cache.eviction.evictedGenerationCount} generations/{cache.eviction.evictedArtifactCount} artifacts</div>
+              {cache.verifiedAgainstLivePublicationAtMs ? <div>live cursor confirmed {new Date(cache.verifiedAgainstLivePublicationAtMs).toISOString()}</div> : null}
+              {cache.issues.length > 0 ? <div className="text-amber-100/54">issues: {cache.issues.slice(0, 3).join(" · ")}</div> : null}
+              {cache.writeError ? <div className="text-red-100/58">write error: {cache.writeError}</div> : null}
+            </div>
+          ) : null}
+          <p className="mt-2 font-mono text-[8.5px] uppercase leading-relaxed tracking-[0.1em] text-white/28">
+            Cache contains only validated static public OSINT artifacts — never secrets, credentials, queries, watch rules, or personalized state. Offline write/sync is not supported.
+          </p>
+          {(onRetrySnapshot || onCancelSnapshotRetry) && retryStatus ? (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {onRetrySnapshot ? <button type="button" onClick={onRetrySnapshot} className="rounded-sm border border-cyan-200/20 bg-cyan-300/[0.055] px-2 py-1 font-mono text-[9px] uppercase tracking-[0.11em] text-cyan-100/70 hover:text-cyan-50">manual bounded retry</button> : null}
+              {onCancelSnapshotRetry ? <button type="button" onClick={onCancelSnapshotRetry} disabled={retryStatus.status !== "waiting" && retryStatus.status !== "in-flight"} className="rounded-sm border border-white/10 bg-white/[0.025] px-2 py-1 font-mono text-[9px] uppercase tracking-[0.11em] text-white/44 disabled:opacity-35">cancel retry</button> : null}
+              <span className="font-mono text-[8.5px] uppercase tracking-[0.1em] text-white/30">
+                {retryStatus.status}{retryStatus.nextRunAtMs ? ` · next ${new Date(retryStatus.nextRunAtMs).toISOString()}` : ""}{retryStatus.lastError ? ` · ${retryStatus.lastError}` : ""}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {snapshotRuntime && snapshotRuntime.totalChunkCount > 0 ? (
         <div className="border-t border-white/8 px-4 py-3">

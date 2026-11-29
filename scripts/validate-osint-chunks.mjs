@@ -78,7 +78,15 @@ try {
       fileName: 'osintSnapshotChunks.ts',
     }).outputText;
     const moduleFixture = { exports: {} };
-    new Function('module', 'exports', 'require', transpiled)(moduleFixture, moduleFixture.exports, frontendRequire);
+    const continuityRequire = (specifier) => {
+      if (specifier === '@/lib/retryPolicy') return { idleRetryState: (maxAttempts = 0) => ({ status: 'idle', attempt: 0, maxAttempts, nextRunAtMs: null, delayMs: null, consecutiveFailures: 0, lastError: null }) };
+      if (specifier === '@/lib/lastKnownGoodCacheTypes') return {
+        emptyCacheEvictionSummary: () => ({ evictedGenerationCount: 0, evictedArtifactCount: 0, evictedBytes: 0, reasons: [] }),
+        createEmptyLastKnownGoodCacheProvenance: (status = 'empty') => ({ schemaVersion: 2, status, storage: 'unknown', publicationSha256: null, snapshotGeneratedAt: null, retrievedAtMs: null, cachedAtMs: null, activatedAtMs: null, cacheAgeMs: null, freshUntilMs: null, expiresAtMs: null, freshness: 'unknown', artifactCount: 0, bytes: 0, maxBytes: 0, maxArtifactBytes: 0, generationCount: 0, maxGenerations: 0, artifactHashes: {}, used: false, integrityValidated: false, checksumValidated: false, eviction: { evictedGenerationCount: 0, evictedArtifactCount: 0, evictedBytes: 0, reasons: [] }, migration: { performed: false, detail: null }, issues: [], writeError: null, verifiedAgainstLivePublicationAtMs: null }),
+      };
+      return frontendRequire(specifier);
+    };
+    new Function('module', 'exports', 'require', transpiled)(moduleFixture, moduleFixture.exports, continuityRequire);
     const browserLib = moduleFixture.exports;
     const browserManifest = browserLib.validateOsintSnapshotManifest(manifest);
     check('browser runtime validator accepts the committed manifest', browserManifest.errors.length === 0, browserManifest.errors.join('; '));

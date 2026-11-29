@@ -53,6 +53,7 @@ import { WatchCenter } from "./WatchCenter";
 import BootSequence from "./BootSequence";
 import type { GodEyeFocusTarget, GodEyeLayerToggles, GodEyeVisualMode } from "./GodEyeGlobe";
 import { createLayerErrorState, type GlobeRootFailure } from "@/lib/layerErrorIsolation";
+import { cacheAgeAtMs, classifyIntelligenceContinuity, formatExactAgeMs, type IntelligenceContinuityClassification } from "@/lib/intelligenceContinuity";
 
 const GodEyeGlobe = dynamic(() => import("./GodEyeGlobe"), {
   ssr: false,
@@ -79,16 +80,28 @@ function verificationCountsLine(cluster: IncidentCluster): string {
   return line || "verification state unavailable";
 }
 
-function describeOsintRuntime(runtime: ReturnType<typeof useOsintSnapshot>["runtime"]): { message: string; tone: "loading" | "warning" | "error" } | null {
+function describeOsintRuntime(
+  runtime: ReturnType<typeof useOsintSnapshot>["runtime"],
+  continuity: IntelligenceContinuityClassification,
+  nowMs: number | null,
+): { message: string; tone: "loading" | "warning" | "error" } | null {
   const progress = `${runtime.usableChunkCount}/${runtime.totalChunkCount || "?"}`;
+  if (continuity.mode === "cached-offline") {
+    const age = nowMs ? cacheAgeAtMs(runtime.cache, nowMs) : runtime.cache.cacheAgeMs;
+    const ageText = age === null ? "unknown age" : `exact cache age ${formatExactAgeMs(age)}`;
+    return { message: `${continuity.label} — ${ageText} · publication ${runtime.cache.publicationSha256?.slice(0, 12) ?? "unknown"} · read-only, no offline write/sync`, tone: "warning" };
+  }
+  if (continuity.mode === "unavailable-source") {
+    return { message: `source unavailable — no validated live, retained, cached, or fallback rows usable; empty domains are not zero coverage`, tone: "error" };
+  }
   if (runtime.phase === "critical-loading" || runtime.phase === "manifest-loading") {
-    return { message: `OSINT lattice ${progress} — critical conflict/context chunks loading; heavy transport/media not yet requested`, tone: "loading" };
+    return { message: `pending chunks — OSINT lattice ${progress}; critical conflict/context loading, heavy transport/media not yet requested`, tone: "loading" };
   }
   if (runtime.phase === "background-loading") {
     return { message: `critical conflict/context ready — ${progress} domain chunks usable; pending layers are loading, not zero coverage`, tone: "loading" };
   }
-  if (runtime.phase === "degraded") {
-    return { message: `OSINT lattice degraded — ${runtime.error ?? "one or more chunks failed"}; retained rows are marked stale, never fresh`, tone: "warning" };
+  if (continuity.mode === "retained-prior-snapshot" || runtime.phase === "degraded") {
+    return { message: `retained prior snapshot — ${runtime.error ?? "live refresh/source confirmation degraded"}; rows are read-only and marked stale, never fresh`, tone: "warning" };
   }
   if (runtime.phase === "failed") {
     return { message: `OSINT lattice unavailable — ${runtime.error ?? "manifest and compatibility artifact failed"}`, tone: "error" };
@@ -768,7 +781,13 @@ export default function GodEyeCommandCenter() {
     conflictEventCount: events.length,
   }), [osintSnapshot, osintRuntime, freshnessNowMs, source, loading, error, lastUpdated, events.length]);
   const layerFreshnessSummary = useMemo(() => summarizeLayerFreshness(layerFreshness), [layerFreshness]);
-  const osintStatus = describeOsintRuntime(osintRuntime);
+  const continuity = useMemo(() => classifyIntelligenceContinuity({
+    runtime: osintRuntime,
+    conflictSource: source,
+    conflictLoading: loading,
+    nowMs: freshnessNowMs ?? osintRuntime.lastCompletedAt ?? osintRuntime.lastCheckedAt ?? 0,
+  }), [osintRuntime, source, loading, freshnessNowMs]);
+  const osintStatus = describeOsintRuntime(osintRuntime, continuity, freshnessNowMs);
   const snapshotReadyForExport = osintRuntime.complete && !osintRuntime.evidencePending;
 
   return (
@@ -855,8 +874,9 @@ export default function GodEyeCommandCenter() {
           visualMode={visualMode}
           onQueryChange={handleQueryChange}
           onVisualModeChange={setVisualMode}
-          onRefresh={() => { void refresh(); }}
+          onRefresh={() => { osintSnapshot.controls.refresh(); void refresh(); }}
           onTogglePause={() => setPaused(!paused)}
+          continuity={continuity}
           sourcePanelOpen={sourcePanelOpen}
           onToggleSourcePanel={() => setSourcePanelOpen((open) => !open)}
           onCopyPermalink={() => { void copyPermalink(); }}
@@ -872,6 +892,10 @@ export default function GodEyeCommandCenter() {
             lastUpdated={lastUpdated}
             correlation={correlation}
             layerFreshness={layerFreshness}
+            continuity={continuity}
+            continuityNowMs={freshnessNowMs}
+            onRetrySnapshot={osintSnapshot.controls.refresh}
+            onCancelSnapshotRetry={osintSnapshot.controls.cancelScheduledRetry}
             renderStatusStore={globeRenderStatusStore}
             reducedEffects={reducedEffects}
             onReducedEffectsChange={setReducedEffects}
@@ -1092,6 +1116,7 @@ export default function GodEyeCommandCenter() {
           theaters={theaters}
           selectedEvent={selectedEvent}
           selectedTheater={selectedTheater}
+          continuity={continuity}
           onEventSelect={handleEventSelect}
           onTheaterSelect={(theater) => {
             if (theater) handleTheaterSelect(theater);

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Activity, ChevronDown, Layers3, X } from "lucide-react";
 import type { ConflictEvent, ConflictTheater } from "@/types/conflict";
+import type { IntelligenceContinuityClassification } from "@/lib/intelligenceContinuity";
 import { SEVERITY_META, formatRelativeTime } from "@/lib/conflictData";
 
 interface MobileIntelSheetProps {
@@ -10,6 +11,7 @@ interface MobileIntelSheetProps {
   theaters: ConflictTheater[];
   selectedEvent: ConflictEvent | null;
   selectedTheater: ConflictTheater | null;
+  continuity?: IntelligenceContinuityClassification;
   onEventSelect: (event: ConflictEvent) => void;
   onTheaterSelect: (theater: ConflictTheater | null) => void;
 }
@@ -19,6 +21,7 @@ export function MobileIntelSheet({
   theaters,
   selectedEvent,
   selectedTheater,
+  continuity,
   onEventSelect,
   onTheaterSelect,
 }: MobileIntelSheetProps) {
@@ -66,6 +69,13 @@ export function MobileIntelSheet({
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {continuity ? (
+              <div role="status" className={`border-b border-white/10 px-4 py-2 font-mono text-[9px] uppercase leading-relaxed tracking-[0.13em] ${continuity.tone === "current" ? "text-emerald-100/70" : continuity.tone === "error" ? "text-red-100/76" : continuity.tone === "info" ? "text-cyan-100/70" : "text-amber-100/74"}`}>
+                {continuity.label} · read-only · {continuity.summary}
+                {continuity.mode !== "live-current" ? <span className="block text-white/34">No offline write/sync. Exports, playback, correlation, and permalinks remain local provenance-preserving reads.</span> : null}
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-2 gap-2 border-b border-white/10 p-3">
               {(["feed", "theaters"] as const).map((item) => (

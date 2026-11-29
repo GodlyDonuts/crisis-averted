@@ -32,6 +32,7 @@ import {
   incidentSpatialExportProjection,
 } from "@/lib/spatialPrecision";
 import { getIncidentEvidenceAssessment, UNIFIED_EVIDENCE_TAXONOMY_VERSION } from "@/lib/evidenceConfidence";
+import { classifyIntelligenceContinuity } from "@/lib/intelligenceContinuity";
 
 /**
  * Comprehensive analyst export bundles and evidence handoff (catalog batch 11).
@@ -898,6 +899,12 @@ export function buildAnalystExportBundle(input: AnalystExportInput): AnalystExpo
   for (const key of Object.keys(retrievalTimestamps).sort(compareStrings)) sortedRetrieval[key] = retrievalTimestamps[key];
 
   const snapshotRuntime = input.snapshotRuntime ?? null;
+  const continuity = snapshotRuntime ? classifyIntelligenceContinuity({
+    runtime: snapshotRuntime,
+    conflictSource: input.feed.source,
+    conflictLoading: false,
+    nowMs: input.generatedAt,
+  }) : null;
   const domainChunkCompleteness = snapshotRuntime ? {
     phase: snapshotRuntime.phase,
     complete: snapshotRuntime.complete,
@@ -911,12 +918,27 @@ export function buildAnalystExportBundle(input: AnalystExportInput): AnalystExpo
     totalChunkCount: snapshotRuntime.totalChunkCount,
     loadedBytes: snapshotRuntime.loadedBytes,
     totalBytes: snapshotRuntime.totalBytes,
+    dataOrigin: snapshotRuntime.dataOrigin,
+    continuity: continuity ? {
+      mode: continuity.mode,
+      label: continuity.label,
+      summary: continuity.summary,
+      readOnly: continuity.readOnly,
+      offlineWriteSyncSupported: continuity.offlineWriteSyncSupported,
+      cacheDisclosure: continuity.cacheDisclosure,
+      localReadOnlyActionsNote: continuity.localReadOnlyActionsNote,
+      liveActionNote: continuity.liveActionNote,
+    } : null,
+    cache: cloneJsonSection(snapshotRuntime.cache),
+    retry: cloneJsonSection(snapshotRuntime.retry),
+    polling: cloneJsonSection(snapshotRuntime.polling),
     chunks: Object.values(snapshotRuntime.chunks)
       .filter((chunk): chunk is NonNullable<typeof chunk> => Boolean(chunk))
       .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id))
       .map((chunk) => ({
         id: chunk.id,
         status: chunk.status,
+        dataOrigin: chunk.dataOrigin,
         critical: chunk.critical,
         stale: chunk.stale,
         retainedFromPrevious: chunk.retainedFromPrevious,
@@ -1188,6 +1210,14 @@ export function buildAnalystExportMarkdown(bundle: AnalystExportBundle): string 
     lines.push(`- correlation pass (\`${correlation.algorithmVersion}\`): ${correlation.incidentCount} canonical incidents from ${correlation.inputRecordCount} records · ${correlation.multiMemberClusterCount} evidence clusters · ${correlation.correlatedEvidenceRecordCount} retained member reports · ${correlation.corroboratedClusterCount} corroborated / ${correlation.inferredClusterCount} inferred / ${correlation.contestedClusterCount} contested · ${correlation.exactDuplicateRecordCount} exact re-ingestions collapsed`);
   }
   lines.push(`- snapshot fetchedAt: ${bundle.provenance.snapshot.fetchedAt || "not loaded"}`);
+  const chunkCompleteness = bundle.provenance.snapshot.domainChunkCompleteness as {
+    continuity?: { mode?: string; label?: string; summary?: string; cacheDisclosure?: string | null } | null;
+    dataOrigin?: string;
+  } | null;
+  if (chunkCompleteness?.continuity) {
+    lines.push(`- continuity: ${chunkCompleteness.continuity.label ?? chunkCompleteness.continuity.mode ?? "unknown"} · data origin ${chunkCompleteness.dataOrigin ?? "unknown"} — ${chunkCompleteness.continuity.summary ?? "no summary"}`);
+    if (chunkCompleteness.continuity.cacheDisclosure) lines.push(`  - offline cache disclosure: ${chunkCompleteness.continuity.cacheDisclosure}`);
+  }
   for (const [key, value] of Object.entries(bundle.provenance.retrievalTimestampsUtc)) {
     lines.push(`  - ${key}: ${value ?? "not supplied"}`);
   }

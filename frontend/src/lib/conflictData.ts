@@ -256,9 +256,12 @@ export interface ConflictDataResult {
   correlation: IncidentCorrelationStats;
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<unknown> {
+async function fetchJsonWithTimeout(url: string, timeoutMs: number, externalSignal?: AbortSignal): Promise<unknown> {
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  const propagateAbort = () => controller.abort();
+  if (externalSignal?.aborted) controller.abort();
+  else externalSignal?.addEventListener("abort", propagateAbort, { once: true });
   try {
     const response = await fetch(url, {
       signal: controller.signal,
@@ -268,14 +271,19 @@ async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<unk
     if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
     return await response.json();
   } finally {
+    externalSignal?.removeEventListener("abort", propagateAbort);
     window.clearTimeout(timeout);
   }
 }
 
-export async function loadConflictEvents(snapshotEvents: ConflictEvent[] = [], sourceGovernanceLedger: SourceGovernanceLedger | null = null): Promise<ConflictDataResult> {
+export async function loadConflictEvents(
+  snapshotEvents: ConflictEvent[] = [],
+  sourceGovernanceLedger: SourceGovernanceLedger | null = null,
+  options: { signal?: AbortSignal } = {},
+): Promise<ConflictDataResult> {
   const fetchedAt = Date.now();
   const [warHeatmap] = await Promise.allSettled([
-    fetchJsonWithTimeout(LIVE_EVENTS_URL, 14000),
+    fetchJsonWithTimeout(LIVE_EVENTS_URL, 14000, options.signal),
   ]);
 
   const events: ConflictEvent[] = [...snapshotEvents];
@@ -295,7 +303,7 @@ export async function loadConflictEvents(snapshotEvents: ConflictEvent[] = [], s
   }
 
   try {
-    const payload = await fetchJsonWithTimeout(FALLBACK_EVENTS_URL, 8000) as { events?: WarHeatmapRawEvent[] };
+    const payload = await fetchJsonWithTimeout(FALLBACK_EVENTS_URL, 8000, options.signal) as { events?: WarHeatmapRawEvent[] };
     const fallbackEvents = (payload.events ?? []).map(normalizeWarHeatmapEvent).filter((event): event is ConflictEvent => event !== null);
     return { ...correlateWithCap([...fallbackEvents, ...snapshotEvents], 2600, fetchedAt, sourceGovernanceLedger), source: "fallback", error: errors.join(" · ") || "Live feeds unavailable", fetchedAt };
   } catch (fallbackError) {

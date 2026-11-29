@@ -6,6 +6,7 @@
     "dev": "next dev",
     "prebuild": "node ../scripts/build-wasm-core.mjs && node ../scripts/build-osint-snapshot.mjs",
     "build": "next build",
+    "postbuild": "node ../scripts/build-service-worker.mjs",
     "start": "node ../scripts/serve-static.mjs",
     "lint": "eslint",
     "validate:url-state": "node ../scripts/validate-operator-url-state.mjs",
@@ -18,7 +19,8 @@
     "validate:wasm-spatial": "node ../scripts/validate-wasm-spatial-index.mjs",
     "validate:reliefweb-ingestion": "node ../scripts/validate-reliefweb-ingestion.mjs",
     "validate-country-choropleth": "node ../scripts/validate-country-choropleth.mjs",
-    "validate:performance-isolation": "node ../scripts/validate-godseye-performance-isolation.mjs"
+    "validate:performance-isolation": "node ../scripts/validate-godseye-performance-isolation.mjs",
+    "validate:offline-continuity": "node ../scripts/validate-offline-continuity.mjs"
   },
   "dependencies": {
     "@elevenlabs/react": "^0.14.0",

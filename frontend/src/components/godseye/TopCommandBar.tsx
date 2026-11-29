@@ -6,6 +6,7 @@ import type { ConflictSummary } from "@/types/conflict";
 import type { OperatorShareFeedback } from "@/hooks/useOperatorUrlStateSync";
 import { MAX_OPERATOR_QUERY_LENGTH } from "@/lib/operatorUrlState";
 import type { GodEyeVisualMode } from "./GodEyeGlobe";
+import type { IntelligenceContinuityClassification } from "@/lib/intelligenceContinuity";
 import { formatCompact, formatRelativeTime } from "@/lib/conflictData";
 
 interface TopCommandBarProps {
@@ -15,6 +16,7 @@ interface TopCommandBarProps {
   refreshing: boolean;
   paused: boolean;
   lastUpdated: number | null;
+  continuity?: IntelligenceContinuityClassification;
   query: string;
   visualMode: GodEyeVisualMode;
   onQueryChange: (query: string) => void;
@@ -48,6 +50,7 @@ export default function TopCommandBar({
   refreshing,
   paused,
   lastUpdated,
+  continuity,
   query,
   visualMode,
   onQueryChange,
@@ -110,9 +113,9 @@ export default function TopCommandBar({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="font-mono text-sm font-semibold tracking-[0.28em] text-white sm:text-base">GOD&apos;S EYE</h1>
-              <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.18em] ${source === "live" ? "border-emerald-300/25 bg-emerald-400/10 text-emerald-200" : "border-amber-300/25 bg-amber-400/10 text-amber-200"}`}>
-                <span className={`h-1.5 w-1.5 rounded-full ${source === "live" ? "bg-emerald-300" : "bg-amber-300"} ${loading ? "animate-pulse" : ""}`} />
-                {source === "live" ? "Live" : source === "fallback" ? "Cached" : "Init"}
+              <span title={continuity ? `${continuity.label}: ${continuity.summary}` : undefined} className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.18em] ${continuity?.tone === "current" || (!continuity && source === "live") ? "border-emerald-300/25 bg-emerald-400/10 text-emerald-200" : continuity?.tone === "error" ? "border-red-300/28 bg-red-400/10 text-red-200" : continuity?.tone === "info" ? "border-cyan-300/25 bg-cyan-400/10 text-cyan-100" : "border-amber-300/25 bg-amber-400/10 text-amber-200"}`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${continuity?.tone === "current" || (!continuity && source === "live") ? "bg-emerald-300" : continuity?.tone === "error" ? "bg-red-300" : continuity?.tone === "info" ? "bg-cyan-300" : "bg-amber-300"} ${loading ? "animate-pulse" : ""}`} />
+                {continuity?.shortLabel ?? (source === "live" ? "Live" : source === "fallback" ? "Retained" : "Init")}
               </span>
             </div>
             <p className="mt-0.5 hidden truncate font-mono text-[10px] uppercase tracking-[0.22em] text-amber-100/38 sm:block">
@@ -203,8 +206,8 @@ export default function TopCommandBar({
             type="button"
             onClick={onRefresh}
             className="flex h-10 w-10 items-center justify-center rounded-sm border border-white/10 bg-white/[0.03] text-white/55 transition hover:border-amber-200/25 hover:text-amber-100"
-            title={lastUpdated ? `Last updated ${formatRelativeTime(lastUpdated)}` : "Refresh intelligence"}
-            aria-label="Refresh intelligence"
+            title={lastUpdated ? `Last updated ${formatRelativeTime(lastUpdated)} · manual bounded retry; never overlaps in-flight requests` : "Manual bounded retry of snapshot and live conflict refresh; never overlaps in-flight requests"}
+            aria-label="Refresh intelligence with bounded manual retry"
           >
             <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
           </button>

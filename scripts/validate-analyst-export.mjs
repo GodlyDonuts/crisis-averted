@@ -103,6 +103,10 @@ transpileModule(
     '@/lib/spatialPrecision': './spatialPrecision.mjs',
   },
 );
+transpileModule(
+  path.join(frontendDir, 'src', 'lib', 'intelligenceContinuity.ts'),
+  'intelligenceContinuity.mjs',
+);
 const exportPath = transpileModule(
   path.join(frontendDir, 'src', 'lib', 'analystExport.ts'),
   'analystExport.mjs',
@@ -110,6 +114,7 @@ const exportPath = transpileModule(
     '@/lib/operatorUrlState': './operatorUrlState.mjs',
     '@/lib/spatialPrecision': './spatialPrecision.mjs',
     '@/lib/evidenceConfidence': './evidenceConfidence.mjs',
+    '@/lib/intelligenceContinuity': './intelligenceContinuity.mjs',
   },
 );
 

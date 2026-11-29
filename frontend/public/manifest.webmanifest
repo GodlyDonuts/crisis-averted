@@ -1,0 +1,18 @@
+{
+  "name": "God's Eye — Public OSINT Command Center",
+  "short_name": "God's Eye",
+  "description": "Read-only public-OSINT intelligence continuity shell. Offline write/sync is not supported.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "browser",
+  "background_color": "#01040a",
+  "theme_color": "#07111d",
+  "icons": [
+    {
+      "src": "./globe.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

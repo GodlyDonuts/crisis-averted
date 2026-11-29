@@ -1,4 +1,6 @@
 import type { OsintSnapshot } from "@/types/conflict";
+import { createEmptyLastKnownGoodCacheProvenance, type LastKnownGoodCacheProvenance } from "@/lib/lastKnownGoodCacheTypes";
+import { idleRetryState, type RetryRuntimeSnapshot } from "@/lib/retryPolicy";
 
 export const OSINT_MANIFEST_SCHEMA_VERSION = "osint-snapshot-manifest/v1";
 export const OSINT_SNAPSHOT_SCHEMA_VERSION = "osint-snapshot/v2-domain-chunked";
@@ -130,6 +132,13 @@ export interface OsintChunkPayload {
 
 export type OsintChunkLoadStatus = "pending" | "loading" | "loaded" | "error" | "degraded";
 
+/** Provenance of the exact bytes backing a chunk row set. `memory-retained` means bytes
+ *  arrived from the network or cache earlier in this tab and are being retained while a
+ *  replacement publication is unavailable or incomplete. */
+export type OsintChunkDataOrigin = "none" | "network" | "memory-retained" | "offline-cache" | "legacy-fallback";
+
+export type OsintSnapshotDataOrigin = "none" | "network-live" | "memory-retained" | "offline-cache" | "legacy-fallback" | "mixed";
+
 export interface OsintChunkRuntimeState {
   id: OsintChunkDomain;
   title: string;
@@ -146,6 +155,7 @@ export interface OsintChunkRuntimeState {
   retainedFromPrevious: boolean;
   stale: boolean;
   loadedAt: number | null;
+  dataOrigin: OsintChunkDataOrigin;
 }
 
 export type OsintSnapshotLoadPhase =
@@ -156,6 +166,14 @@ export type OsintSnapshotLoadPhase =
   | "complete"
   | "degraded"
   | "failed";
+
+export interface OsintSnapshotPollingState {
+  baseIntervalMs: number;
+  nextPollAtMs: number | null;
+  consecutiveFailures: number;
+  backoffInUse: boolean;
+  maxBackoffAttempts: number;
+}
 
 export interface OsintSnapshotRuntime {
   phase: OsintSnapshotLoadPhase;
@@ -177,9 +195,29 @@ export interface OsintSnapshotRuntime {
   loadedBytes: number;
   totalBytes: number;
   integrity: "pending" | "verified" | "unavailable" | "failed";
+  /** Provenance of the currently displayed domain bytes. Mixed means different domains are
+   *  backed by different generations/origins and must not be described as one current snapshot. */
+  dataOrigin: OsintSnapshotDataOrigin;
+  cache: LastKnownGoodCacheProvenance;
+  retry: RetryRuntimeSnapshot;
+  polling: OsintSnapshotPollingState;
+  browserOnline: boolean | null;
 }
 
-export type LoadedOsintSnapshot = OsintSnapshot & { runtime: OsintSnapshotRuntime };
+export interface OsintSnapshotClientControls {
+  /** Manual retry of the static publication. If a refresh is in flight or sleeping between
+   *  bounded attempts, the retry is queued and the current abortable wait is cancelled; no
+   *  overlapping manifest/chunk request is created. */
+  refresh: () => void;
+  /** Cancels abortable retry waits/in-flight static publication requests. Automatic polling
+   *  resumes at its normal interval unless the component unmounts. */
+  cancelScheduledRetry: () => void;
+}
+
+export type LoadedOsintSnapshot = OsintSnapshot & {
+  runtime: OsintSnapshotRuntime;
+  controls: OsintSnapshotClientControls;
+};
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -380,7 +418,20 @@ export function createRuntimeState(reference: OsintChunkReference, status: Osint
     retainedFromPrevious: false,
     stale: reference.retrieval.preservedOrStale,
     loadedAt: null,
+    dataOrigin: "none",
   };
+}
+
+export function deriveSnapshotDataOrigin(chunkStates: Partial<Record<OsintChunkDomain, OsintChunkRuntimeState>>): OsintSnapshotDataOrigin {
+  const origins = new Set<OsintChunkDataOrigin>();
+  for (const state of Object.values(chunkStates)) {
+    if (state?.dataOrigin && state.dataOrigin !== "none") origins.add(state.dataOrigin);
+  }
+  if (origins.size === 0) return "none";
+  if (origins.size > 1) return "mixed";
+  const origin = [...origins][0];
+  if (origin === "network") return "network-live";
+  return origin;
 }
 
 export function deriveRuntime({
@@ -391,6 +442,11 @@ export function deriveRuntime({
   lastCompletedAt = null,
   externalError = null,
   integrity = "pending",
+  dataOrigin,
+  cache,
+  retry,
+  polling,
+  browserOnline = null,
 }: {
   manifest: OsintSnapshotManifest | null;
   chunkStates: Partial<Record<OsintChunkDomain, OsintChunkRuntimeState>>;
@@ -399,6 +455,11 @@ export function deriveRuntime({
   lastCompletedAt?: number | null;
   externalError?: string | null;
   integrity?: OsintSnapshotRuntime["integrity"];
+  dataOrigin?: OsintSnapshotDataOrigin;
+  cache?: LastKnownGoodCacheProvenance;
+  retry?: RetryRuntimeSnapshot;
+  polling?: OsintSnapshotPollingState;
+  browserOnline?: boolean | null;
 }): OsintSnapshotRuntime {
   const states = Object.values(chunkStates).filter((state): state is OsintChunkRuntimeState => Boolean(state));
   const totalChunkCount = manifest?.chunks.length ?? states.length;
@@ -447,6 +508,17 @@ export function deriveRuntime({
     loadedBytes: loadedStates.reduce((sum, state) => sum + state.bytes, 0),
     totalBytes: manifest?.publication.totalChunkBytes ?? states.reduce((sum, state) => sum + state.bytes, 0),
     integrity,
+    dataOrigin: dataOrigin ?? deriveSnapshotDataOrigin(chunkStates),
+    cache: cache ?? createEmptyLastKnownGoodCacheProvenance("empty"),
+    retry: retry ?? idleRetryState(),
+    polling: polling ?? {
+      baseIntervalMs: 5 * 60 * 1000,
+      nextPollAtMs: null,
+      consecutiveFailures: 0,
+      backoffInUse: false,
+      maxBackoffAttempts: 6,
+    },
+    browserOnline,
   };
 }
 
@@ -473,6 +545,7 @@ export function createLegacyRuntime(snapshot: OsintSnapshot, detail: string, che
       retainedFromPrevious: false,
       stale: true,
       loadedAt: checkedAt,
+      dataOrigin: "legacy-fallback",
     };
   }
   const runtime = deriveRuntime({
