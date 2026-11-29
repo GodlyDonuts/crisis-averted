@@ -32,6 +32,7 @@ import type { ConflictEvent, ConflictTheater, GdeltGeoNewsMention, IodaInternetO
 import { degreesLat, degreesLong, eciToGeodetic, gstime, propagate, twoline2satrec } from "satellite.js";
 import { classifyAircraftRole, escapeHtml, formatRelativeTime, naturalEventColor, normalizeCategory, normalizeTheaterName, SEVERITY_META } from "@/lib/conflictData";
 import { formatUtcExact, resolveIncidentOccurrenceWindow, type PlaybackMode } from "@/lib/incidentTime";
+import { getIncidentEvidenceAssessment } from "@/lib/evidenceConfidence";
 import {
   DOMAIN_FRESHNESS_POLICIES,
   assessLaunchSchedule,
@@ -886,10 +887,15 @@ function incidentClusterTooltip(cluster: IncidentCluster, playbackActive: boolea
     ? `${formatUtcExact(cluster.earliestOccurredAt)} → ${formatUtcExact(cluster.latestOccurredAt)}`
     : "time unavailable";
   const expansion = incidentClusterExpansionTarget(cluster.resolution);
+  const verificationLine = (["corroborated", "confirmed-authoritative", "single-source", "unconfirmed", "inferred", "contested", "corrected", "retracted", "unknown"] as const)
+    .map((state) => [state, cluster.verificationStateCounts[state] ?? 0] as const)
+    .filter(([, count]) => count > 0)
+    .map(([state, count]) => `${state} ${clusterCountText(count)}`)
+    .join(" · ") || "verification state unavailable";
   const clickLine = expansion
     ? `click zooms predictably to H3 r${expansion.resolution} (one native hierarchy step)`
     : "click opens the exact member inspection list; H3 r5 is the finest implemented expansion";
-  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${severity.color}">INCIDENT CLUSTER · EXACT COUNT · H3 R${cluster.resolution}</div><div class="godseye-tooltip__title">${clusterCountText(cluster.count)} aggregated incident${cluster.count === 1 ? "" : "s"}</div><div class="godseye-tooltip__meta">${playbackActive ? "Playback-frame filtered population" : "Filtered incident population"} · aggregation only, never deletion or sampling. Export scope semantics are unchanged. Critical incidents are exempt from absorption and render individually${cluster.exemptCriticalCount > 0 ? ` (${clusterCountText(cluster.exemptCriticalCount)} in this H3 cell)` : ""}.</div><div class="godseye-tooltip__meta">${escapeHtml(severityLine)}</div><div class="godseye-tooltip__meta">${escapeHtml(categoryLine)}${remainingCategories > 0 ? ` · other categories ${clusterCountText(remainingCategories)}` : ""}</div><div class="godseye-tooltip__meta">${escapeHtml(timeLine)}</div><div class="godseye-tooltip__meta">spatial precision distribution: ${escapeHtml(precisionLine)} · ${clusterCountText(cluster.spatiallyUncertainCount)} uncertainty/reference-treated · ${clusterCountText(cluster.unknownSpatialCount)} unknown · ${clusterCountText(cluster.temporalUncertaintyCount)} uncertain time</div><div class="godseye-tooltip__meta">verified ${clusterCountText(cluster.verifiedCount)} · unverified ${clusterCountText(cluster.unverifiedCount)} · corroborated ${clusterCountText(cluster.corroboratedCount)} · contested ${clusterCountText(cluster.contestedCount)}</div><div class="godseye-tooltip__meta">cell ${escapeHtml(cluster.cell)}${cluster.parentCell ? ` · parent ${escapeHtml(cluster.parentCell)}` : " · root resolution"} · nominal H3 edge ${cluster.nominalEdgeKm.toFixed(1)} km</div><div class="godseye-tooltip__meta">Weighted spherical centroid of stored member coordinates ${cluster.lat.toFixed(5)}, ${cluster.lng.toFixed(5)} — an aggregation anchor, never an incident origin, footprint, or uncertainty boundary.</div><div class="godseye-tooltip__meta">${escapeHtml(clickLine)}</div></div>`;
+  return `<div class="godseye-tooltip"><div class="godseye-tooltip__eyebrow" style="color:${severity.color}">INCIDENT CLUSTER · EXACT COUNT · H3 R${cluster.resolution}</div><div class="godseye-tooltip__title">${clusterCountText(cluster.count)} aggregated incident${cluster.count === 1 ? "" : "s"}</div><div class="godseye-tooltip__meta">${playbackActive ? "Playback-frame filtered population" : "Filtered incident population"} · aggregation only, never deletion or sampling. Export scope semantics are unchanged. Critical incidents are exempt from absorption and render individually${cluster.exemptCriticalCount > 0 ? ` (${clusterCountText(cluster.exemptCriticalCount)} in this H3 cell)` : ""}.</div><div class="godseye-tooltip__meta">${escapeHtml(severityLine)}</div><div class="godseye-tooltip__meta">${escapeHtml(categoryLine)}${remainingCategories > 0 ? ` · other categories ${clusterCountText(remainingCategories)}` : ""}</div><div class="godseye-tooltip__meta">${escapeHtml(timeLine)}</div><div class="godseye-tooltip__meta">spatial precision distribution: ${escapeHtml(precisionLine)} · ${clusterCountText(cluster.spatiallyUncertainCount)} uncertainty/reference-treated · ${clusterCountText(cluster.unknownSpatialCount)} unknown · ${clusterCountText(cluster.temporalUncertaintyCount)} uncertain time</div><div class="godseye-tooltip__meta">verification states: ${escapeHtml(verificationLine)}</div><div class="godseye-tooltip__meta">publisher verified flags ${clusterCountText(cluster.verifiedCount)} · flags are provenance only, never independent confirmation · legacy correlation corroborated ${clusterCountText(cluster.corroboratedCount)} · contested ${clusterCountText(cluster.contestedCount)}</div><div class="godseye-tooltip__meta">cell ${escapeHtml(cluster.cell)}${cluster.parentCell ? ` · parent ${escapeHtml(cluster.parentCell)}` : " · root resolution"} · nominal H3 edge ${cluster.nominalEdgeKm.toFixed(1)} km</div><div class="godseye-tooltip__meta">Weighted spherical centroid of stored member coordinates ${cluster.lat.toFixed(5)}, ${cluster.lng.toFixed(5)} — an aggregation anchor, never an incident origin, footprint, or uncertainty boundary.</div><div class="godseye-tooltip__meta">${escapeHtml(clickLine)}</div></div>`;
 }
 
 function incidentRenderAccount(frame: IncidentGlyphFrame, selection: AdaptiveViewportSelection<IncidentRenderGlyph>): RenderedCountAccount {
@@ -1870,6 +1876,7 @@ export default function GodEyeGlobe({
           ? `<div class="godseye-tooltip__meta">${conflictEvent.incident.memberCount} linked reports · ${conflictEvent.incident.independentFamilyCount} independent source ${conflictEvent.incident.independentFamilyCount === 1 ? "family" : "families"} · ${escapeHtml(conflictEvent.incident.confidence)}</div>`
           : "";
         const spatialAssessment = incidentSpatialAssessmentFor(conflictEvent);
+        const verification = getIncidentEvidenceAssessment(conflictEvent);
         const occurrence = resolveIncidentOccurrenceWindow(conflictEvent);
         const unresolvedNow = unresolvedWindowIntersectsPlaybackFrame(conflictEvent, playbackFrame);
         const occurrenceLine = occurrence
@@ -1881,6 +1888,7 @@ export default function GodEyeGlobe({
             <div class="godseye-tooltip__title">${escapeHtml(conflictEvent.title)}</div>
             <div class="godseye-tooltip__meta">${escapeHtml(conflictEvent.country)} · ${escapeHtml(conflictEvent.conflict)} · ${formatRelativeTime(conflictEvent.occurredAt)}</div>
             <div class="godseye-tooltip__meta">${escapeHtml(incidentSpatialSummaryLine(spatialAssessment))}</div>
+            <div class="godseye-tooltip__meta">verification ${escapeHtml(verification.state)} · evidence support ${verification.supportScore}/100 · ${escapeHtml(verification.reasons[0] ?? "reason unavailable")}</div>
             <div class="godseye-tooltip__meta">Stored coordinate ${conflictEvent.lat.toFixed(5)}, ${conflictEvent.lng.toFixed(5)} retained exactly · ${escapeHtml(spatialAssessment.sourceField ?? "no precision field")}: ${escapeHtml(spatialAssessment.sourceValueMeaning)}</div>
             ${occurrenceLine}
             ${corroboration}

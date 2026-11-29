@@ -728,7 +728,7 @@ export function buildWatchAlertSummary(alert: WatchAlert): string {
     lines.push("- no evidence references retained");
   } else {
     for (const ref of alert.evidenceRefs) {
-      lines.push(`- ${ref.eventId} [${ref.temporalMembership}] ${ref.title} | ${ref.theater}/${ref.region}/${ref.country} | ${ref.severity}/${ref.category} | casualty measure ${ref.casualtyMeasure} | families ${ref.independentFamilyCount} | reports ${ref.evidenceReportCount} | ${ref.sourceName ?? "source unavailable"} ${ref.sourceUrl ?? ""}`.trim());
+      lines.push(`- ${ref.eventId} [${ref.temporalMembership}] ${ref.title} | ${ref.theater}/${ref.region}/${ref.country} | ${ref.severity}/${ref.category} | casualty measure ${ref.casualtyMeasure} | verification ${ref.verificationState ?? "unknown"} (${ref.evidenceSupportScore ?? 0}/100 evidence support) | families ${ref.independentFamilyCount} | reports ${ref.evidenceReportCount} | ${ref.sourceName ?? "source unavailable"} ${ref.sourceUrl ?? ""}`.trim());
       if (ref.evidenceMemberEventIds.length > 0) lines.push(`  correlated member report ids: ${ref.evidenceMemberEventIds.join(", ")}`);
     }
   }

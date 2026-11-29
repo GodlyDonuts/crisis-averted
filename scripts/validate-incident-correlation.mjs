@@ -70,6 +70,18 @@ const correlationPath = transpileModule(
     '@/lib/incidentTime': './incidentTime.mjs',
   },
 );
+const spatialPrecisionPath = transpileModule(
+  path.join(frontendDir, 'src', 'lib', 'spatialPrecision.ts'),
+  'spatialPrecision.mjs',
+);
+transpileModule(
+  path.join(frontendDir, 'src', 'lib', 'evidenceConfidence.ts'),
+  'evidenceConfidence.mjs',
+  {
+    '@/lib/incidentTime': './incidentTime.mjs',
+    '@/lib/spatialPrecision': './spatialPrecision.mjs',
+  },
+);
 const conflictDataPath = transpileModule(
   path.join(frontendDir, 'src', 'lib', 'conflictData.ts'),
   'conflictData.mjs',
@@ -77,6 +89,7 @@ const conflictDataPath = transpileModule(
     '@/lib/assets': './assets-stub.mjs',
     '@/lib/incidentCorrelation': './incidentCorrelation.mjs',
     '@/lib/incidentTime': './incidentTime.mjs',
+    '@/lib/evidenceConfidence': './evidenceConfidence.mjs',
   },
 );
 

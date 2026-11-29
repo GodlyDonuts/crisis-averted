@@ -107,6 +107,11 @@ export function ConvergenceInspector({ analysis, evidencePending = false, cards,
                 <p className="mt-1.5 line-clamp-2 font-mono text-[9px] leading-relaxed text-white/34">
                   {card.classificationReason}
                 </p>
+                {card.verificationContext ? (
+                  <p className="mt-1 font-mono text-[8.5px] uppercase tracking-[0.08em] text-cyan-100/38">
+                    incident verification {card.verificationContext.state} · unchanged by convergence
+                  </p>
+                ) : null}
               </button>
               <button
                 type="button"

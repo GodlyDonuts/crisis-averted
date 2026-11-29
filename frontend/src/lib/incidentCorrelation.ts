@@ -428,9 +428,11 @@ function isCorrelatable(event: ConflictEvent, now: number): boolean {
 
 function canonicalQuality(event: ConflictEvent): number {
   const precisionBoost = event.precision !== null ? ((7 - Math.min(7, Math.max(1, event.precision))) / 7) * 0.05 : 0;
+  // Canonical choice is a deterministic representative/selection heuristic only. The legacy
+  // publisher `verified` boolean is deliberately excluded: it is provenance metadata, never
+  // independent verification or evidence quality under unified-evidence-confidence/v1.
   return (
     event.intensity +
-    (event.verified ? 0.08 : 0) +
     (event.ucdp ? 0.06 : 0) +
     precisionBoost +
     Math.min(event.sources.length, 3) * 0.01

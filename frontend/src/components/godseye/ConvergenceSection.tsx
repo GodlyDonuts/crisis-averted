@@ -82,6 +82,11 @@ export function ConvergenceSection({ card, event }: ConvergenceSectionProps) {
       </div>
 
       <p className="mt-2 text-[11.5px] leading-relaxed text-white/52">{card.classificationReason}</p>
+      {card.verificationContext ? (
+        <p className="mt-2 rounded-sm border border-cyan-200/10 bg-cyan-300/[0.032] px-2 py-1.5 font-mono text-[9px] uppercase leading-relaxed tracking-[0.08em] text-cyan-100/52">
+          Incident verification remains {card.verificationContext.state} · evidence support {card.verificationContext.supportScore}/100. Convergence co-occurrence never verifies the incident or changes this state.
+        </p>
+      ) : null}
       {copied ? <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.12em] text-emerald-200/60">analyst summary copied</p> : null}
 
       <div className="mt-3 space-y-2">

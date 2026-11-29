@@ -40,6 +40,24 @@ The ledger distinguishes publisher time, record time, retrieval time, build time
 
 Some combined collections cannot currently attribute every row to one source (notably `naturalEvents` and mixed `mapOfWarsEvents`). Their ledger entries say so conservatively. Map of Wars nested upstream publishers are represented through the aggregator's upstream caveats and source strings; they are not independently re-licensed by this repository.
 
+## Unified verification/evidence terminology (catalog batch 24)
+
+The web console now uses the versioned `unified-evidence-confidence/v1` taxonomy for canonical conflict incidents. The taxonomy is a discrete evidence-state grammar, not a confidence continuum, AI judgment, operational-warning authority, or probability of truth:
+
+- `unconfirmed` — an incident claim is visible but lacks traceable provenance; this is not a denial.
+- `single-source` — traceable evidence rests on one source family/report chain; additional links inside that chain are not independent corroboration.
+- `corroborated` — at least two independent source families report materially consistent incident evidence. Corroboration is source convergence, not certification.
+- `confirmed-authoritative` — a final authoritative methodology explicitly marks the record clear/verified under its own rules (for example a final clear UCDP GED row). This is authoritative coding, not absolute proof.
+- `contested` — retained evidence materially disagrees; contradictions remain visible and penalized rather than averaged away.
+- `corrected` / `retracted` — reserved for explicit publisher lifecycle metadata. They are never inferred merely because sources disagree.
+- `inferred` — records were algorithmically grouped within one source family, so linkage is inference rather than independent corroboration.
+- `contextual` — transport positions, media mentions, humanitarian metadata, outage detections, environmental observations, launch schedules, and similar non-incident evidence. These can describe their own measurement domain or convergence geometry but never verify a conflict incident.
+- `not-applicable` / `unknown` — verification is not meaningful for a reference object, or essential metadata is missing/malformed.
+
+Each incident carries exact factor-level evidence support: source independence, corroboration, source authority, freshness, spatial precision, temporal precision, methodology, and explicit contradiction/provenance/temporal penalties. Missing evidence contributes zero and is never renormalized upward. Registry `confidence` entries are attached as provenance/methodology evidence when the loaded governance ledger contains the publisher; they are never treated as proof that any individual incident occurred.
+
+The legacy incident-correlation labels (`corroborated`, `single-source`, `inferred`, `contested`) remain for backward compatibility, but they describe deterministic evidence linkage only. Legacy `verified` booleans are publisher-reported provenance flags: they do not independently confirm incidents, do not count as a second source family, and are displayed as “publisher flag” rather than an unqualified verification badge. Multi-domain convergence classifications remain separate from incident verification states; convergence can never raise or lower incident verification by itself.
+
 ## Publication gate
 
 Run:

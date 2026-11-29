@@ -65,6 +65,15 @@ function createDefaultFilters(): ConflictFilters {
 const DEFAULT_LAYERS: GodEyeLayerToggles = DEFAULT_OPERATOR_LAYERS;
 const EMPTY_SNAPSHOT_CONFLICT_EVENTS: ConflictEvent[] = [];
 
+function verificationCountsLine(cluster: IncidentCluster): string {
+  const line = (["corroborated", "confirmed-authoritative", "single-source", "unconfirmed", "inferred", "contested", "corrected", "retracted", "unknown"] as const)
+    .map((state) => [state, cluster.verificationStateCounts[state] ?? 0] as const)
+    .filter(([, count]) => count > 0)
+    .map(([state, count]) => `${state} ${count}`)
+    .join(" · ");
+  return line || "verification state unavailable";
+}
+
 function describeOsintRuntime(runtime: ReturnType<typeof useOsintSnapshot>["runtime"]): { message: string; tone: "loading" | "warning" | "error" } | null {
   const progress = `${runtime.usableChunkCount}/${runtime.totalChunkCount || "?"}`;
   if (runtime.phase === "critical-loading" || runtime.phase === "manifest-loading") {
@@ -94,7 +103,7 @@ export default function GodEyeCommandCenter() {
     },
     [osintSnapshot.mapOfWarsEvents]
   );
-  const { events, source, loading, refreshing, error, lastUpdated, correlation, paused, setPaused, refresh } = useConflictEvents(snapshotConflictEvents);
+  const { events, source, loading, refreshing, error, lastUpdated, correlation, paused, setPaused, refresh } = useConflictEvents(snapshotConflictEvents, osintSnapshot.provenanceLedger ?? null);
   const {
     ready: watchStorageReady,
     rules: watchRules,
@@ -919,7 +928,8 @@ export default function GodEyeCommandCenter() {
                 <div>showing {inspectedIncidentCluster.count.toLocaleString("en-US")} of {inspectedIncidentCluster.count.toLocaleString("en-US")} — no truncation, sampling, or cap</div>
                 <div>severity critical {inspectedIncidentCluster.criticalCount} · high {inspectedIncidentCluster.highCount} · medium {inspectedIncidentCluster.severityCounts.medium} · low {inspectedIncidentCluster.severityCounts.low}</div>
                 <div>spatial uncertainty/reference {inspectedIncidentCluster.spatiallyUncertainCount} · coarse {inspectedIncidentCluster.coarseSpatialCount} · unknown {inspectedIncidentCluster.unknownSpatialCount} · temporal uncertainty {inspectedIncidentCluster.temporalUncertaintyCount}</div>
-                <div>verified {inspectedIncidentCluster.verifiedCount} · unverified {inspectedIncidentCluster.unverifiedCount} · corroborated {inspectedIncidentCluster.corroboratedCount} · contested {inspectedIncidentCluster.contestedCount}</div>
+                <div>verification states {verificationCountsLine(inspectedIncidentCluster)}</div>
+                <div>publisher verified flags {inspectedIncidentCluster.verifiedCount} · flags are provenance only, never independent confirmation · legacy correlation corroborated {inspectedIncidentCluster.corroboratedCount} · contested {inspectedIncidentCluster.contestedCount}</div>
                 <div className="normal-case tracking-normal">cell {inspectedIncidentCluster.cell}{inspectedIncidentCluster.parentCell ? ` · parent ${inspectedIncidentCluster.parentCell}` : ""}; weighted centroid is an aggregation anchor, not an incident origin or uncertainty boundary.</div>
               </div>
               <button type="button" onClick={() => setInspectedIncidentCluster(null)} className="mt-3 rounded-sm border border-white/12 px-2.5 py-1 font-mono text-[9px] uppercase tracking-[0.14em] text-white/62 transition hover:border-red-200/30 hover:text-red-100">Close inspection</button>

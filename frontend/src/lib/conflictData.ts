@@ -9,12 +9,14 @@ import type {
   IncidentCorrelationStats,
   MapOfWarsRawEvent,
   SeverityKey,
+  SourceGovernanceLedger,
   TimelineBucket,
   TimeWindowKey,
   WarHeatmapRawEvent,
 } from "@/types/conflict";
 import { assetPath } from "@/lib/assets";
 import { correlateConflictEvents } from "@/lib/incidentCorrelation";
+import { getIncidentEvidenceAssessment, withUnifiedEvidenceAssessments } from "@/lib/evidenceConfidence";
 import { createDayOccurrenceWindow, createSecondOccurrenceWindow, createUcdpOccurrenceWindow } from "@/lib/incidentTime";
 
 const LIVE_EVENTS_URL = "https://warheatmap.app/functions/eventsLite";
@@ -237,9 +239,13 @@ export function normalizeWarHeatmapEvent(raw: WarHeatmapRawEvent): ConflictEvent
  * probable duplicates become evidence members of a canonical incident with deterministic
  * rationale, and the statistics of the pass are exposed for source-status transparency.
  */
-function correlateWithCap(events: ConflictEvent[], cap: number): { events: ConflictEvent[]; correlation: IncidentCorrelationStats } {
+function correlateWithCap(events: ConflictEvent[], cap: number, assessmentNowMs?: number, sourceGovernanceLedger?: SourceGovernanceLedger | null): { events: ConflictEvent[]; correlation: IncidentCorrelationStats } {
   const correlated = correlateConflictEvents(events);
-  return { events: correlated.incidents.slice(0, cap), correlation: correlated.stats };
+  const assessed = withUnifiedEvidenceAssessments(correlated.incidents, { nowMs: assessmentNowMs, sourceGovernanceLedger });
+  return {
+    events: assessed.events.slice(0, cap),
+    correlation: { ...correlated.stats, verificationAssessment: assessed.summary },
+  };
 }
 
 export interface ConflictDataResult {
@@ -266,7 +272,7 @@ async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<unk
   }
 }
 
-export async function loadConflictEvents(snapshotEvents: ConflictEvent[] = []): Promise<ConflictDataResult> {
+export async function loadConflictEvents(snapshotEvents: ConflictEvent[] = [], sourceGovernanceLedger: SourceGovernanceLedger | null = null): Promise<ConflictDataResult> {
   const fetchedAt = Date.now();
   const [warHeatmap] = await Promise.allSettled([
     fetchJsonWithTimeout(LIVE_EVENTS_URL, 14000),
@@ -282,23 +288,23 @@ export async function loadConflictEvents(snapshotEvents: ConflictEvent[] = []): 
   } else if (warHeatmap.status === "rejected") errors.push(`WarHeatMap: ${warHeatmap.reason instanceof Error ? warHeatmap.reason.message : "unavailable"}`);
 
   if (liveEventCount > 0) {
-    return { ...correlateWithCap(events, 2600), source: "live", error: errors.join(" · ") || null, fetchedAt };
+    return { ...correlateWithCap(events, 2600, fetchedAt, sourceGovernanceLedger), source: "live", error: errors.join(" · ") || null, fetchedAt };
   }
   if (events.length > 0) {
-    return { ...correlateWithCap(events, 2600), source: "fallback", error: errors.join(" · ") || "Using cached OSINT snapshot", fetchedAt };
+    return { ...correlateWithCap(events, 2600, fetchedAt, sourceGovernanceLedger), source: "fallback", error: errors.join(" · ") || "Using cached OSINT snapshot", fetchedAt };
   }
 
   try {
     const payload = await fetchJsonWithTimeout(FALLBACK_EVENTS_URL, 8000) as { events?: WarHeatmapRawEvent[] };
     const fallbackEvents = (payload.events ?? []).map(normalizeWarHeatmapEvent).filter((event): event is ConflictEvent => event !== null);
-    return { ...correlateWithCap([...fallbackEvents, ...snapshotEvents], 2600), source: "fallback", error: errors.join(" · ") || "Live feeds unavailable", fetchedAt };
+    return { ...correlateWithCap([...fallbackEvents, ...snapshotEvents], 2600, fetchedAt, sourceGovernanceLedger), source: "fallback", error: errors.join(" · ") || "Live feeds unavailable", fetchedAt };
   } catch (fallbackError) {
     return {
       events: [],
       source: "fallback",
       error: fallbackError instanceof Error ? fallbackError.message : "Unable to load conflict data",
       fetchedAt,
-      correlation: correlateConflictEvents([]).stats,
+      correlation: correlateWithCap([], 2600, fetchedAt, sourceGovernanceLedger).correlation,
     };
   }
 }
@@ -357,14 +363,17 @@ export function filterConflictEvents(events: ConflictEvent[], filters: ConflictF
   });
 }
 
+/**
+ * @deprecated Legacy compatibility wrapper. New UI/export surfaces must use the explicit
+ * `evidenceAssessment` object, whose factor-level reasons expose exactly how this score was
+ * formed. The numeric result is evidence support, not verification probability.
+ */
 export function estimateEventConfidence(event: ConflictEvent): { score: number; label: "low" | "moderate" | "high" } {
-  const precisionScore = event.precision === null ? 0.35 : event.precision <= 2 ? 1 : event.precision <= 4 ? 0.65 : 0.3;
-  const documentedSourceCount = event.ucdp?.number_of_sources && event.ucdp.number_of_sources > 0 ? event.ucdp.number_of_sources : event.sources.length;
-  const sourceScore = Math.min(1, documentedSourceCount / 3);
-  const verificationScore = event.verified ? 1 : 0.25;
-  const specificityScore = event.countedCasualties > 0 || event.displaced > 0 ? 0.8 : 0.5;
-  const score = Math.round((precisionScore * 0.24 + sourceScore * 0.28 + verificationScore * 0.34 + specificityScore * 0.14) * 100);
-  return { score, label: score >= 70 ? "high" : score >= 45 ? "moderate" : "low" };
+  const assessment = getIncidentEvidenceAssessment(event);
+  return {
+    score: assessment.supportScore,
+    label: assessment.supportScore >= 65 ? "high" : assessment.supportScore >= 45 ? "moderate" : "low",
+  };
 }
 
 export function summarizeEvents(events: ConflictEvent[]): ConflictSummary {

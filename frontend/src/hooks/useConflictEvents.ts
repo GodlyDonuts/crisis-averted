@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { loadConflictEvents } from "@/lib/conflictData";
-import type { ConflictEvent, IncidentCorrelationStats } from "@/types/conflict";
+import type { ConflictEvent, IncidentCorrelationStats, SourceGovernanceLedger } from "@/types/conflict";
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
@@ -19,7 +19,7 @@ interface ConflictEventsState {
   refresh: () => Promise<void>;
 }
 
-export function useConflictEvents(snapshotEvents: ConflictEvent[] = []): ConflictEventsState {
+export function useConflictEvents(snapshotEvents: ConflictEvent[] = [], sourceGovernanceLedger: SourceGovernanceLedger | null = null): ConflictEventsState {
   const [events, setEvents] = useState<ConflictEvent[]>([]);
   const [source, setSource] = useState<"live" | "fallback" | null>(null);
   const [loading, setLoading] = useState(true);
@@ -35,7 +35,7 @@ export function useConflictEvents(snapshotEvents: ConflictEvent[] = []): Conflic
     const requestId = ++requestSeqRef.current;
     setRefreshing(true);
     try {
-      const result = await loadConflictEvents(snapshotEvents);
+      const result = await loadConflictEvents(snapshotEvents, sourceGovernanceLedger);
       if (!mountedRef.current || requestId !== requestSeqRef.current) return;
       setEvents(result.events);
       setSource(result.source);
@@ -50,7 +50,7 @@ export function useConflictEvents(snapshotEvents: ConflictEvent[] = []): Conflic
       setLoading(false);
       setRefreshing(false);
     }
-  }, [snapshotEvents]);
+  }, [snapshotEvents, sourceGovernanceLedger]);
 
   useEffect(() => {
     mountedRef.current = true;

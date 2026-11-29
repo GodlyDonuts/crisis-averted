@@ -18,6 +18,7 @@ import {
   measureIncidentTemporalCoverage,
   resolveIncidentOccurrenceWindow,
 } from "@/lib/incidentTime";
+import { getIncidentEvidenceAssessment } from "@/lib/evidenceConfidence";
 
 /**
  * Deterministic escalation-surge indicators (catalog batch 8).
@@ -308,6 +309,7 @@ function compareIncidents(a: PreparedIncident, b: PreparedIncident): number {
 
 function evidenceRef(incident: PreparedIncident, temporalMembership: "definite" | "possible"): EscalationEvidenceRef {
   const event = incident.event;
+  const verification = getIncidentEvidenceAssessment(event);
   return {
     eventId: event.id,
     title: event.title,
@@ -325,6 +327,9 @@ function evidenceRef(incident: PreparedIncident, temporalMembership: "definite" 
     evidenceMemberEventIds: (event.evidence?.members ?? []).map((member) => member.event.id).sort(),
     sourceName: event.sourceName ?? event.sources[0]?.name ?? null,
     sourceUrl: event.sourceUrl ?? event.sources[0]?.url ?? null,
+    verificationState: verification.state,
+    verificationStateLabel: verification.stateLabel,
+    evidenceSupportScore: verification.supportScore,
   };
 }
 
@@ -745,7 +750,7 @@ export function buildSurgeAnalystSummary(signal: EscalationSignal): string {
     lines.push("- no definite or possible recent evidence references retained");
   } else {
     for (const ref of signal.evidenceRefs) {
-      lines.push(`- ${ref.eventId} [${ref.temporalMembership}] ${ref.title} | ${ref.severity}/${ref.category} | casualty measure ${ref.casualtyMeasure} | families ${ref.independentFamilyCount} | reports ${ref.evidenceReportCount} | ${ref.sourceName ?? "source unavailable"} ${ref.sourceUrl ?? ""}`.trim());
+      lines.push(`- ${ref.eventId} [${ref.temporalMembership}] ${ref.title} | ${ref.severity}/${ref.category} | casualty measure ${ref.casualtyMeasure} | verification ${ref.verificationState ?? "unknown"} (${ref.evidenceSupportScore ?? 0}/100 evidence support) | families ${ref.independentFamilyCount} | reports ${ref.evidenceReportCount} | ${ref.sourceName ?? "source unavailable"} ${ref.sourceUrl ?? ""}`.trim());
       if (ref.evidenceMemberEventIds.length > 0) lines.push(`  correlated member report ids: ${ref.evidenceMemberEventIds.join(", ")}`);
     }
   }

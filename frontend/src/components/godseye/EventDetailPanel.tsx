@@ -1,10 +1,12 @@
 "use client";
 
 import { BadgeCheck, Copy, Crosshair, ExternalLink, GitMerge, MapPin, X } from "lucide-react";
+import { getIncidentEvidenceAssessment, UNIFIED_EVIDENCE_TAXONOMY_VERSION } from "@/lib/evidenceConfidence";
+import { VerificationBadge } from "./VerificationBadge";
 import type { ConflictEvent, ConflictTheater, IncidentConvergenceCard, IncidentCorrelationConfidence, OsintSnapshot } from "@/types/conflict";
 import { RegionalIntel } from "./RegionalIntel";
 import { ConvergenceSection } from "./ConvergenceSection";
-import { estimateEventConfidence, formatCompact, formatRelativeTime, formatUtcTime, normalizeCategory, SEVERITY_META } from "@/lib/conflictData";
+import { formatCompact, formatRelativeTime, formatUtcTime, normalizeCategory, SEVERITY_META } from "@/lib/conflictData";
 import { formatUtcExact } from "@/lib/incidentTime";
 import { classifyIncidentSpatialPrecision, incidentSpatialSummaryLine } from "@/lib/spatialPrecision";
 
@@ -103,7 +105,7 @@ const SOURCE_FAMILY_LABEL: Record<string, string> = {
 export default function EventDetailPanel({ event, theater, snapshot, convergenceCard = null, onClose, onTheaterFocus }: EventDetailPanelProps) {
   const severity = SEVERITY_META[event.severity];
   const threatIndex = Math.round(event.intensity * 100);
-  const confidence = estimateEventConfidence(event);
+  const verification = getIncidentEvidenceAssessment(event);
   const occurrence = event.occurrence;
   const spatialAssessment = classifyIncidentSpatialPrecision(event);
   const occurrenceIsUncertain = Boolean(occurrence && occurrence.precision !== "second");
@@ -127,9 +129,10 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
       `SPATIAL SOURCE FIELD: ${spatialAssessment.sourceField ?? "none"} = ${spatialAssessment.sourceValue ?? "not supplied"} · ${spatialAssessment.sourceValueMeaning}`,
       `CATEGORY/SEVERITY: ${normalizeCategory(event.category)} / ${event.severity}`,
       `REPORTED KILLED: ${event.killed}; COUNTED CASUALTIES: ${event.countedCasualties}; DISPLACED: ${event.displaced}`,
-      `PRIORITY SCORE: ${threatIndex}/100; CONFIDENCE: ${confidence.score}/100 (${confidence.label})`,
+      `PRIORITY SCORE: ${threatIndex}/100; VERIFICATION STATE: ${verification.state} (${verification.stateLabel}); EVIDENCE SUPPORT: ${verification.supportScore}/100 (${verification.supportBand}, not probability)`,
+      `VERIFICATION PRIMARY REASON: ${verification.reasons[0] ?? "unavailable"}`,
       ...(event.incident ? [
-        `CORROBORATION: ${event.incident.confidence} — ${event.incident.memberCount} retained report(s) across ${event.incident.independentFamilyCount} independent source family/families`,
+        `CORRELATION: ${event.incident.confidence} — ${event.incident.memberCount} retained report(s) across ${event.incident.independentFamilyCount} independent source family/families`,
       ] : []),
       ...(event.evidence && event.evidence.contradictions.length > 0 ? [
         `CONTRADICTIONS: ${event.evidence.contradictions.map((item) => item.summary).join(" | ")}`,
@@ -158,9 +161,13 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
               <span className="rounded-full border border-white/10 bg-white/[0.035] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-white/48">
                 {normalizeCategory(event.category)}
               </span>
+              <VerificationBadge assessment={verification} />
               {event.verified && (
-                <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.16em] text-amber-100/54">
-                  <BadgeCheck className="h-3.5 w-3.5" /> {event.ucdp?.dataset_release.includes("candidate") ? "UCDP clear" : "Verified"}
+                <span
+                  className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.16em] text-amber-100/54"
+                  title="Publisher-reported verification flag retained as provenance metadata. It is not independent corroboration and does not by itself confirm the incident."
+                >
+                  <BadgeCheck className="h-3.5 w-3.5" /> Publisher flag
                 </span>
               )}
             </div>
@@ -205,7 +212,7 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
             </div>
           ) : null}
           <p className="mt-2 font-mono text-[9px] uppercase leading-relaxed tracking-[0.1em] text-white/28">
-            Severity, recency, casualties, displacement, precision, and verification contribute to this score.
+            Severity, recency, casualties, displacement, precision, and publisher-verification provenance contribute to the legacy priority score. The unified verification state below is assessed separately with explicit factors.
           </p>
         </div>
 
@@ -214,7 +221,50 @@ export default function EventDetailPanel({ event, theater, snapshot, convergence
           <DetailMetric label="Counted casualties" value={event.countedCasualties > 0 ? formatCompact(event.countedCasualties) : "--"} />
           <DetailMetric label="Displaced" value={event.displaced > 0 ? formatCompact(event.displaced) : "--"} />
           <DetailMetric label="Geo precision" value={spatialAssessment.label} />
-          <DetailMetric label="Confidence" value={`${confidence.score}/100 ${confidence.label}`} accent={confidence.label === "low"} />
+          <DetailMetric label="Evidence support" value={`${verification.supportScore}/100 ${verification.supportBand}`} accent={verification.supportBand === "very-low" || verification.supportBand === "low"} />
+        </div>
+
+        <div className="mt-4 rounded-sm border border-cyan-200/12 bg-cyan-300/[0.032] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-mono text-[10px] uppercase tracking-[0.22em] text-cyan-100/52">Unified evidence state</p>
+            <VerificationBadge assessment={verification} />
+          </div>
+          <p className="mt-2 text-[12px] leading-relaxed text-white/62">{verification.reasons[0]}</p>
+          <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2">
+            {verification.factors.map((factor) => (
+              <div key={factor.key}>
+                <div className="flex items-center justify-between font-mono text-[8.5px] uppercase tracking-[0.1em] text-white/34">
+                  <span>{factor.label}</span>
+                  <span>{factor.score}/{factor.maxScore}</span>
+                </div>
+                <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/[0.07]">
+                  <div className="h-full rounded-full bg-cyan-200/48" style={{ width: `${factor.maxScore ? (factor.score / factor.maxScore) * 100 : 0}%` }} />
+                </div>
+              </div>
+            ))}
+          </div>
+          {verification.penalties.length > 0 ? (
+            <div className="mt-2.5 space-y-1">
+              {verification.penalties.map((penalty) => (
+                <p key={penalty.key} className="rounded-sm border border-amber-200/13 bg-amber-300/[0.045] px-2 py-1 font-mono text-[9px] uppercase leading-relaxed tracking-[0.08em] text-amber-100/58">
+                  {penalty.key} −{penalty.points}: {penalty.rationale}
+                </p>
+              ))}
+            </div>
+          ) : null}
+          <details className="mt-2.5 rounded-sm border border-white/8 bg-black/16 px-2 py-1.5">
+            <summary className="cursor-pointer font-mono text-[9px] uppercase tracking-[0.14em] text-white/38 hover:text-white/62">
+              Exact factor reasons · taxonomy {UNIFIED_EVIDENCE_TAXONOMY_VERSION}
+            </summary>
+            <div className="mt-2 space-y-1.5 border-l border-white/10 pl-2">
+              {verification.reasons.slice(0, 9).map((reason) => (
+                <p key={reason} className="font-mono text-[9px] leading-relaxed text-white/42">{reason}</p>
+              ))}
+              {verification.limitations.map((limitation) => (
+                <p key={limitation} className="font-mono text-[9px] uppercase leading-relaxed tracking-[0.08em] text-amber-100/36">{limitation}</p>
+              ))}
+            </div>
+          </details>
         </div>
 
         <div className="mt-4 rounded-sm border border-white/8 bg-white/[0.022] p-3.5">

@@ -759,8 +759,10 @@ fn canonical_quality(event: &Incident) -> f64 {
         .precision
         .map(|precision| ((7 - precision.clamp(1, 7)) as f64 / 7.0) * 0.05)
         .unwrap_or(0.0);
+    // Canonical choice is only a deterministic representative heuristic. The publisher
+    // `verified` boolean is provenance metadata, never independent verification or evidence
+    // quality under the web console's unified-evidence-confidence/v1 terminology.
     event.intensity as f64
-        + if event.verified { 0.08 } else { 0.0 }
         + if event.ucdp.is_some() { 0.06 } else { 0.0 }
         + precision_boost
         + event.sources.len().min(3) as f64 * 0.01

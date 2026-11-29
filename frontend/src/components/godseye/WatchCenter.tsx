@@ -546,7 +546,7 @@ function WatchAlertCard({
                   >
                     <span className="block truncate">{ref.title}</span>
                     <span className="mt-0.5 block font-mono text-[8.5px] uppercase tracking-[0.08em] text-white/30">
-                      {ref.eventId} · {ref.temporalMembership} · {ref.independentFamilyCount} families · casualty {formatCompact(ref.casualtyMeasure)}
+                      {ref.eventId} · {ref.temporalMembership} · {ref.verificationState ?? "unknown"} · support {ref.evidenceSupportScore ?? 0}/100 · {ref.independentFamilyCount} families · casualty {formatCompact(ref.casualtyMeasure)}
                     </span>
                   </button>
                   {ref.sourceUrl ? (
@@ -670,7 +670,7 @@ function SurgeSignalCard({ signal, eventsById, onCopy, onSelectEvent, onFocusThe
               >
                 <span className="block truncate text-[11px] text-white/72">{ref.title}</span>
                 <span className="mt-0.5 block font-mono text-[8.5px] uppercase tracking-[0.08em] text-white/30">
-                  {ref.eventId} · {ref.temporalMembership} · {ref.independentFamilyCount} families · casualty {formatCompact(ref.casualtyMeasure)}
+                  {ref.eventId} · {ref.temporalMembership} · {ref.verificationState ?? "unknown"} · support {ref.evidenceSupportScore ?? 0}/100 · {ref.independentFamilyCount} families · casualty {formatCompact(ref.casualtyMeasure)}
                 </span>
               </button>
             );

@@ -11,6 +11,7 @@ import type {
   IncidentMembership,
   OsintSnapshot,
   UcdpGedEventMetadata,
+  UnifiedEvidenceAssessment,
   WatchEvaluationResult,
   WatchRule,
 } from "@/types/conflict";
@@ -30,6 +31,7 @@ import {
   classifyIncidentSpatialPrecision,
   incidentSpatialExportProjection,
 } from "@/lib/spatialPrecision";
+import { getIncidentEvidenceAssessment, UNIFIED_EVIDENCE_TAXONOMY_VERSION } from "@/lib/evidenceConfidence";
 
 /**
  * Comprehensive analyst export bundles and evidence handoff (catalog batch 11).
@@ -59,6 +61,9 @@ import {
  *   co-occurrence rather than causation. Attribution/licensing caveats travel with the export.
  */
 
+// The v1 envelope intentionally permits backwards-compatible additive JSON fields and
+// trailing CSV columns. Exact feature semantics are pinned in generator.algorithmVersions
+// (including unifiedEvidenceConfidence), while breaking renames/removals require v2.
 export const ANALYST_EXPORT_SCHEMA_VERSION = "godseye-analyst-export/v1";
 
 export const ANALYST_EXPORT_UNVERIFIED_CAVEAT =
@@ -246,6 +251,7 @@ export interface ExportableIncident {
   ucdp: Record<string, string | number | boolean | null> | null;
   acled: Record<string, string | number | boolean | null> | null;
   incident: IncidentMembership | null;
+  evidenceAssessment: UnifiedEvidenceAssessment;
   evidence: {
     clusterId: string;
     canonicalEventId: string;
@@ -374,6 +380,7 @@ export function projectIncidentForExport(event: ConflictEvent, embedEvidence: bo
     ucdp: projectUcdp(event.ucdp),
     acled: projectAcled(event.acled),
     incident: projectMembership(event.incident),
+    evidenceAssessment: cloneJsonSection(getIncidentEvidenceAssessment(event)) ?? getIncidentEvidenceAssessment(event),
     evidence: null,
   };
 
@@ -521,6 +528,7 @@ export interface AnalystExportBundle {
       internetOutageMeta: unknown;
       cyberVulnerabilityMeta: unknown;
       reliefwebMeta: unknown;
+      provenanceLedger: unknown;
       droppedSections: string[];
     };
     retrievalTimestampsUtc: Record<string, string | null>;
@@ -925,6 +933,7 @@ export function buildAnalystExportBundle(input: AnalystExportInput): AnalystExpo
   const algorithmVersions: Record<string, string | number> = {
     exportSchema: ANALYST_EXPORT_SCHEMA_VERSION,
     operatorUrlState: OPERATOR_URL_STATE_VERSION,
+    unifiedEvidenceConfidence: UNIFIED_EVIDENCE_TAXONOMY_VERSION,
   };
   if (input.feed.correlation?.algorithmVersion) algorithmVersions.incidentCorrelation = input.feed.correlation.algorithmVersion;
   if (input.convergence?.algorithmVersion) algorithmVersions.domainConvergence = input.convergence.algorithmVersion;
@@ -942,7 +951,7 @@ export function buildAnalystExportBundle(input: AnalystExportInput): AnalystExpo
   ];
 
   const exportContents = [
-    "filtered canonical incidents with occurrence windows (epoch ms + UTC ISO), severity/category/casualty fields, verification state, spatial precision class/source-field/meaning/uncertainty-radius disclosure, ACLED and UCDP precision metadata when supplied, and full citation URL lists",
+    "filtered canonical incidents with occurrence windows (epoch ms + UTC ISO), severity/category/casualty fields, unified verification state plus exact factor/penalty reasons, legacy publisher verified flags as provenance only, spatial precision class/source-field/meaning/uncertainty-radius disclosure, ACLED and UCDP precision metadata when supplied, and full citation URL lists",
     "full evidence-cluster memberships for correlated incidents: per-member source family, pairwise correlation score, ordered rationale lines, embedded member report rows, and contradiction records with member ids",
     "active filter scope (time window, category groups, severities, theater, disclosed search text), operator scope (visual mode, layers, panels, refresh state, camera when fixed), and playback lens state",
     "source and provenance metadata: feed origin and fetch time, correlation pass statistics, snapshot retrieval timestamps, per-domain record counts, ingestion meta for UCDP/GDELT/IODA/ReliefWeb/cyber sources, and degraded-source errors",
@@ -1044,6 +1053,7 @@ export function buildAnalystExportBundle(input: AnalystExportInput): AnalystExpo
         internetOutageMeta: cloneMeta(snapshot?.internetOutageMeta ?? null, "internetOutageMeta"),
         cyberVulnerabilityMeta: cloneMeta(snapshot?.cyberVulnerabilityMeta ?? null, "cyberVulnerabilityMeta"),
         reliefwebMeta: cloneMeta(snapshot?.reliefwebMeta ?? null, "reliefwebMeta"),
+        provenanceLedger: cloneMeta(snapshot?.provenanceLedger ?? null, "provenanceLedger"),
         droppedSections: droppedSnapshotSections.sort(compareStrings),
       },
       retrievalTimestampsUtc: sortedRetrieval,
@@ -1094,6 +1104,7 @@ function evidenceRefMarkdown(ref: unknown): string {
   const typed = ref as {
     eventId?: string; title?: string; temporalMembership?: string; severity?: string; category?: string;
     casualtyMeasure?: number; independentFamilyCount?: number; evidenceReportCount?: number;
+    verificationState?: string; evidenceSupportScore?: number;
     sourceName?: string | null; sourceUrl?: string | null; evidenceMemberEventIds?: string[];
   };
   const parts = [
@@ -1102,6 +1113,7 @@ function evidenceRefMarkdown(ref: unknown): string {
     String(typed.title ?? ""),
     `| ${typed.severity ?? "?"}/${typed.category ?? "?"}`,
     `| casualty measure ${typed.casualtyMeasure ?? 0}`,
+    `| verification ${typed.verificationState ?? "unknown"} (${typed.evidenceSupportScore ?? 0}/100 evidence support)`,
     `| families ${typed.independentFamilyCount ?? 1}`,
     `| reports ${typed.evidenceReportCount ?? 1}`,
     `| ${typed.sourceName ?? "source unavailable"}${typed.sourceUrl ? ` — ${typed.sourceUrl}` : ""}`,
@@ -1199,11 +1211,13 @@ export function buildAnalystExportMarkdown(bundle: AnalystExportBundle): string 
   shown.forEach((incident, index) => {
     lines.push(`### ${index + 1}. ${incident.title}`);
     lines.push("");
-    lines.push(`- id: \`${incident.id}\` · ${incident.severity}/${incident.category} (${incident.categoryGroup}) · verified flag: ${incident.verified ? "yes" : "no"}`);
+    lines.push(`- id: \`${incident.id}\` · ${incident.severity}/${incident.category} (${incident.categoryGroup}) · publisher verified flag: ${incident.verified ? "yes (provenance only)" : "no"}`);
+    lines.push(`- unified verification: ${incident.evidenceAssessment.state} (${incident.evidenceAssessment.stateLabel}) · evidence support ${incident.evidenceAssessment.supportScore}/100 ${incident.evidenceAssessment.supportBand} — ${incident.evidenceAssessment.reasons[0] ?? "reason unavailable"}`);
     lines.push(`- occurred: ${incident.occurredAtUtc ?? "time unavailable"}${incident.occurrence ? ` · source-supported window ${incident.occurrence.startUtc ?? "?"} through ${incident.occurrence.endExclusiveUtc ?? "?"} (end exclusive, ${incident.occurrence.precision}/${incident.occurrence.basis}: ${incident.occurrence.label})` : " · no resolvable occurrence window"}`);
     lines.push(`- location: lat ${incident.lat}, lng ${incident.lng} (legacy precision ${incident.precision ?? "unavailable"}) · ${incident.country} · ${incident.region} · theater ${incident.theater} · conflict: ${incident.conflict}`);
     lines.push(`- spatial precision: ${incident.spatial.label} — ${incident.spatial.coordinateMeaning} Source field ${incident.spatial.sourceField ?? "none"}: ${incident.spatial.sourceValueMeaning}${incident.spatial.uncertaintyRadiusKm !== null ? ` · source-stated uncertainty radius ${incident.spatial.uncertaintyRadiusKm} km` : " · no source-supplied numeric uncertainty radius"}.`);
     lines.push(`- reported impact: ${incident.killed} killed / ${incident.countedCasualties} counted casualties / ${incident.displaced} displaced — unverified source claims, not confirmed figures`);
+    lines.push(`- evidence factors: ${incident.evidenceAssessment.factors.map((factor) => `${factor.key} ${factor.score}/${factor.maxScore}`).join("; ")}${incident.evidenceAssessment.penalties.length > 0 ? ` · penalties: ${incident.evidenceAssessment.penalties.map((penalty) => `${penalty.key} -${penalty.points}`).join("; ")}` : " · no explicit penalties"}`);
     if (incident.detail) lines.push(`- detail: ${incident.detail}`);
     if (incident.sources.length > 0) {
       lines.push("- citations:");
@@ -1263,11 +1277,15 @@ export function buildAnalystExportMarkdown(bundle: AnalystExportBundle): string 
     for (const cardValue of bundle.convergenceCards) {
       const card = cardValue as {
         eventId?: string; classification?: string; classificationReason?: string; convergenceIndex?: number;
+        verificationContext?: { state?: string; stateLabel?: string; supportScore?: number; note?: string };
         independentFamilyCount?: number; domains?: { domain?: string; family?: string; bestScore?: number; qualifies?: boolean; findingCount?: number; coverageNote?: string | null; findings?: { label?: string; distanceKm?: number; timeGapHours?: number; score?: number; qualifies?: boolean; url?: string | null; provenance?: { source?: string; url?: string | null } }[] }[];
         evidenceGaps?: { domain?: string; reason?: string }[]; uncertaintyNotes?: string[];
       };
       lines.push(`### incident \`${card.eventId ?? "unknown"}\` — ${card.classification ?? "unclassified"} (index ${card.convergenceIndex ?? 0})`);
       lines.push(`- ${card.classificationReason ?? ""}`);
+      if (card.verificationContext) {
+        lines.push(`- incident verification state: ${card.verificationContext.state ?? "unknown"} (${card.verificationContext.stateLabel ?? "unknown"}; evidence support ${card.verificationContext.supportScore ?? 0}/100) — unchanged by convergence`);
+      }
       for (const domain of card.domains ?? []) {
         lines.push(`- ${domain.domain ?? "?"} [${domain.family ?? "?"}] best score ${domain.bestScore ?? 0}${domain.qualifies ? " (qualifying)" : ""} across ${domain.findingCount ?? 0} finding(s)${domain.coverageNote ? ` — coverage caveat: ${domain.coverageNote}` : ""}`);
         for (const finding of (domain.findings ?? []).slice(0, MAX_MARKDOWN_FINDINGS_PER_DOMAIN)) {
@@ -1366,7 +1384,7 @@ export function csvRow(values: unknown[]): string {
   return values.map(csvCell).join(",");
 }
 
-export const INCIDENT_CSV_HEADER = ["id", "occurred_utc", "occurrence_start_utc", "occurrence_end_exclusive_utc", "occurrence_precision", "occurrence_basis", "lat", "lng", "severity", "category", "country", "conflict", "killed", "counted_casualties", "displaced", "precision", "verified", "title", "sources", "ucdp_release", "ucdp_code_status", "ucdp_side_a", "ucdp_side_b", "ucdp_low", "ucdp_best", "ucdp_high", "ucdp_date_start", "ucdp_date_end", "ucdp_where_prec", "ucdp_date_prec", "ucdp_source_count", "ucdp_source_article", "source_family", "canonical_incident_id", "correlation_confidence", "evidence_report_count", "independent_family_count", "contradiction_kinds", "evidence_member_ids", "spatial_precision_class", "spatial_label", "spatial_coordinate_meaning", "spatial_source_authority", "spatial_source_field", "spatial_source_value", "spatial_source_value_meaning", "spatial_uncertainty_radius_km", "spatial_display_radius_km", "spatial_geometry_treatment", "spatial_caveat", "acled_event_id_cnty", "acled_geo_precision", "acled_time_precision", "acled_location", "acled_admin1", "acled_admin2"];
+export const INCIDENT_CSV_HEADER = ["id", "occurred_utc", "occurrence_start_utc", "occurrence_end_exclusive_utc", "occurrence_precision", "occurrence_basis", "lat", "lng", "severity", "category", "country", "conflict", "killed", "counted_casualties", "displaced", "precision", "verified", "title", "sources", "ucdp_release", "ucdp_code_status", "ucdp_side_a", "ucdp_side_b", "ucdp_low", "ucdp_best", "ucdp_high", "ucdp_date_start", "ucdp_date_end", "ucdp_where_prec", "ucdp_date_prec", "ucdp_source_count", "ucdp_source_article", "source_family", "canonical_incident_id", "correlation_confidence", "evidence_report_count", "independent_family_count", "contradiction_kinds", "evidence_member_ids", "spatial_precision_class", "spatial_label", "spatial_coordinate_meaning", "spatial_source_authority", "spatial_source_field", "spatial_source_value", "spatial_source_value_meaning", "spatial_uncertainty_radius_km", "spatial_display_radius_km", "spatial_geometry_treatment", "spatial_caveat", "acled_event_id_cnty", "acled_geo_precision", "acled_time_precision", "acled_location", "acled_admin1", "acled_admin2", "verification_state", "verification_state_label", "evidence_support_score", "evidence_support_band", "verification_primary_reason", "verification_factor_summary", "verification_penalty_summary", "verification_taxonomy_version"];
 
 export function incidentCsvRow(incident: ExportableIncident): string {
   return csvRow([
@@ -1426,6 +1444,14 @@ export function incidentCsvRow(incident: ExportableIncident): string {
     incident.acled?.location ?? "",
     incident.acled?.admin1 ?? "",
     incident.acled?.admin2 ?? "",
+    incident.evidenceAssessment.state,
+    incident.evidenceAssessment.stateLabel,
+    incident.evidenceAssessment.supportScore,
+    incident.evidenceAssessment.supportBand,
+    incident.evidenceAssessment.reasons[0] ?? "",
+    incident.evidenceAssessment.factors.map((factor) => `${factor.key}:${factor.score}/${factor.maxScore}`).join(" | "),
+    incident.evidenceAssessment.penalties.map((penalty) => `${penalty.key}:-${penalty.points}`).join(" | "),
+    incident.evidenceAssessment.taxonomyVersion,
   ]);
 }
 

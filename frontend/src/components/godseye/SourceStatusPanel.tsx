@@ -89,6 +89,16 @@ function formatLedgerAge(seconds: number | null): string {
   return formatAgeCompact(seconds);
 }
 
+function unifiedVerificationSummary(summary: NonNullable<IncidentCorrelationStats["verificationAssessment"]>): string {
+  const ordered = ["corroborated", "confirmed-authoritative", "single-source", "unconfirmed", "inferred", "contested", "corrected", "retracted", "unknown"] as const;
+  const text = ordered
+    .map((state) => [state, summary.stateCounts[state] ?? 0] as const)
+    .filter(([, count]) => count > 0)
+    .map(([state, count]) => `${count} ${state}`)
+    .join(" · ");
+  return text || "no assessed incidents";
+}
+
 function Row({ label, value, warn = false }: { label: string; value: string; warn?: boolean }) {
   return (
     <div className="flex items-center justify-between gap-4 border-b border-white/7 px-3 py-2 last:border-b-0">
@@ -196,6 +206,13 @@ export function SourceStatusPanel({ snapshot, snapshotRuntime, conflictSource, c
               value={`${correlation.corroboratedClusterCount} corroborated · ${correlation.inferredClusterCount} inferred · ${correlation.contestedClusterCount} contested`}
               warn={correlation.contestedClusterCount > 0}
             />
+            {correlation.verificationAssessment ? (
+              <Row
+                label="Unified verification"
+                value={`${unifiedVerificationSummary(correlation.verificationAssessment)} · ${correlation.verificationAssessment.taxonomyVersion}`}
+                warn={correlation.verificationAssessment.stateCounts.contested > 0 || correlation.verificationAssessment.stateCounts.retracted > 0}
+              />
+            ) : null}
             <Row
               label="Correlation integrity"
               value={`${correlation.correlatedEvidenceRecordCount} reports retained as evidence · ${correlation.exactDuplicateRecordCount} exact re-ingestions · ${correlation.elapsedMs} ms`}

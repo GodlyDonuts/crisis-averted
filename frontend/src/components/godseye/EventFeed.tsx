@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { BadgeCheck, GitMerge, RadioTower } from "lucide-react";
+import { GitMerge, RadioTower } from "lucide-react";
 import type { ConflictEvent } from "@/types/conflict";
 import { formatRelativeTime, normalizeCategory, SEVERITY_META } from "@/lib/conflictData";
+import { getIncidentEvidenceAssessment } from "@/lib/evidenceConfidence";
+import { VerificationBadge } from "./VerificationBadge";
 
 interface EventFeedProps {
   events: ConflictEvent[];
@@ -51,6 +53,7 @@ export default function EventFeed({ events, selectedEventId, onEventSelect }: Ev
         ) : feedEvents.map((event) => {
           const selected = event.id === selectedEventId;
           const severity = SEVERITY_META[event.severity];
+          const verification = getIncidentEvidenceAssessment(event);
           return (
             <button
               key={event.id}
@@ -84,12 +87,7 @@ export default function EventFeed({ events, selectedEventId, onEventSelect }: Ev
                         ×{event.incident.memberCount}
                       </span>
                     )}
-                    {event.verified && (
-                      <span className="inline-flex items-center gap-1 text-amber-100/46">
-                        <BadgeCheck className="h-3 w-3" />
-                        Verified
-                      </span>
-                    )}
+                    <VerificationBadge assessment={verification} compact />
                   </span>
                 </div>
               </div>

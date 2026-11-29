@@ -101,6 +101,113 @@ export type ConflictSourceFamily = "warheatmap" | "mapofwars" | "ucdp" | "acled"
  */
 export type IncidentCorrelationConfidence = "corroborated" | "single-source" | "inferred" | "contested";
 
+/**
+ * Unified verification/evidence state taxonomy (catalog batch 24). These are discrete,
+ * evidence-gated states, not a confidence continuum and not an AI-generated judgment.
+ *
+ * - unconfirmed: an incident claim exists, but traceable provenance is absent or too thin
+ *   to treat it as a supported source report. This is not a denial.
+ * - single-source: the claim is traceable to one source family/report chain. Additional
+ *   links inside that chain do not create independent corroboration.
+ * - corroborated: at least two independent source families report materially consistent
+ *   incident evidence. Corroboration is source convergence, never certification of truth.
+ * - confirmed-authoritative: a final authoritative methodology explicitly marks the record
+ *   clear/verified under its own rules. This is authoritative coding, not absolute proof.
+ * - contested: retained evidence materially disagrees; contradictions remain visible.
+ * - corrected/retracted: only explicit publisher lifecycle metadata may enter these states;
+ *   disagreement alone never fabricates a correction or retraction.
+ * - inferred: records were algorithmically grouped within one family; linkage is inference,
+ *   not independent corroboration.
+ * - contextual: transport positions, media mentions, humanitarian metadata, outage
+ *   detections, environmental observations, and similar non-incident observations. They
+ *   may describe their own measurement domain but never verify a conflict incident.
+ * - not-applicable: verification is not meaningful for a reference/schedule/non-event object.
+ * - unknown: essential metadata is missing, malformed, or unclassifiable.
+ */
+export type UnifiedVerificationState =
+  | "unconfirmed"
+  | "single-source"
+  | "corroborated"
+  | "confirmed-authoritative"
+  | "contested"
+  | "corrected"
+  | "retracted"
+  | "inferred"
+  | "contextual"
+  | "not-applicable"
+  | "unknown";
+
+export type EvidenceAssessmentFactorKey =
+  | "independence"
+  | "corroboration"
+  | "source-authority"
+  | "freshness"
+  | "spatial-precision"
+  | "temporal-precision"
+  | "methodology";
+
+export interface EvidenceAssessmentFactor {
+  key: EvidenceAssessmentFactorKey;
+  label: string;
+  /** Deterministic points awarded within maxScore. Missing evidence contributes zero and is never renormalized upward. */
+  score: number;
+  maxScore: number;
+  evidencePresent: boolean;
+  rationale: string;
+}
+
+export interface EvidenceAssessmentPenalty {
+  key: "contradiction" | "internal-inconsistency" | "missing-provenance" | "invalid-temporal-metadata";
+  points: number;
+  rationale: string;
+}
+
+export interface UnifiedEvidenceAssessment {
+  schemaVersion: string;
+  taxonomyVersion: string;
+  state: UnifiedVerificationState;
+  stateLabel: string;
+  shortLabel: string;
+  /** Deterministic evidence-support score, not a probability and not operational confidence. */
+  supportScore: number;
+  supportBand: "very-low" | "low" | "moderate" | "high" | "very-high";
+  factors: EvidenceAssessmentFactor[];
+  penalties: EvidenceAssessmentPenalty[];
+  /** Ordered human-readable reasons; the first entry is the state-determining reason. */
+  reasons: string[];
+  limitations: string[];
+  contextualExclusions: string[];
+  provenance: {
+    sourceFamily: ConflictSourceFamily;
+    sourceName: string | null;
+    citationCount: number;
+    publisherVerifiedFlag: boolean;
+    authoritativeBasis: string | null;
+    lifecycleStatus: "none" | "corrected" | "retracted";
+    updatedAt: number | null;
+    /** Additive source-registry facts when the loaded governance ledger contains the publisher. */
+    registry?: {
+      sourceId: string;
+      authority: string;
+      verification: string;
+      coverage: string;
+      automation: string;
+      licenseStatus: string;
+      redistributionRisk: string;
+      attribution: string;
+    } | null;
+  };
+}
+
+/** Explicit publisher lifecycle metadata. No current public feed populates this; it exists so future corrections/retractions never have to be inferred from disagreement. */
+export interface VerificationLifecycleMetadata {
+  status: "corrected" | "retracted";
+  note: string;
+  revisedAt?: string | null;
+  sourceUrl?: string | null;
+  supersedesEventId?: string | null;
+}
+
 export type IncidentContradictionKind = "fatalities" | "actors" | "location";
 
 export interface IncidentContradiction {
@@ -217,6 +324,10 @@ export interface ConflictEvent {
   incident?: IncidentMembership;
   /** Evidence cluster drill-down, present only on canonical representatives that absorbed at least one additional report. */
   evidence?: IncidentEvidenceCluster;
+  /** Explicit publisher correction/retraction metadata. Absence means no lifecycle claim; it must never be inferred. */
+  verificationLifecycle?: VerificationLifecycleMetadata;
+  /** Versioned unified evidence assessment attached after deterministic correlation. */
+  evidenceAssessment?: UnifiedEvidenceAssessment;
 }
 
 /** Deterministic statistics of one correlation pass, exposed for source-status transparency. */
@@ -236,6 +347,13 @@ export interface IncidentCorrelationStats {
   candidatePairCount: number;
   evaluatedPairCount: number;
   elapsedMs: number;
+  /** Additive batch-24 unified assessment accounting. Legacy consumers may ignore it. */
+  verificationAssessment?: {
+    taxonomyVersion: string;
+    assessedIncidentCount: number;
+    missingAssessmentCount: number;
+    stateCounts: Record<UnifiedVerificationState, number>;
+  };
 }
 
 export interface ConflictTheater {
@@ -1089,6 +1207,17 @@ export interface SourceGovernanceSummary {
   freshnessStateCounts: Record<string, number>;
 }
 
+/** Static artifact provenance entry. Only the identity/source fields needed by clients are
+ * required; the generated artifact may carry additional audit metadata. */
+export interface StaticArtifactProvenanceLedgerEntry {
+  collection: string;
+  label: string;
+  artifactPath: string;
+  present: boolean;
+  sourceIds: string[];
+  sources: SourceLedgerEntry[];
+}
+
 export interface SourceGovernanceLedger {
   schemaVersion: string;
   governanceVersion: string;
@@ -1096,6 +1225,9 @@ export interface SourceGovernanceLedger {
   generatedAt: string;
   legalPosition: string;
   collections: Record<string, CollectionProvenanceLedgerEntry>;
+  /** Static emitted artifacts such as the committed conflict fallback. Runtime-only sources
+   *  can appear here even when they are not represented in a snapshot collection. */
+  artifacts?: Record<string, StaticArtifactProvenanceLedgerEntry>;
   summary: SourceGovernanceSummary;
 }
 
@@ -1333,6 +1465,14 @@ export interface IncidentConvergenceCard {
   independentFamilies: ConvergenceEvidenceFamily[];
   evidenceGaps: ConvergenceEvidenceGap[];
   uncertaintyNotes: string[];
+  /** Unified incident-verification context at analysis time. Convergence never mutates it. */
+  verificationContext?: {
+    taxonomyVersion: string;
+    state: UnifiedVerificationState;
+    stateLabel: string;
+    supportScore: number;
+    note: string;
+  };
   disclaimer: string;
 }
 
@@ -1462,6 +1602,10 @@ export interface EscalationEvidenceRef {
   evidenceMemberEventIds: string[];
   sourceName: string | null;
   sourceUrl: string | null;
+  /** Additive unified taxonomy snapshot for the referenced canonical incident. */
+  verificationState?: UnifiedVerificationState;
+  verificationStateLabel?: string;
+  evidenceSupportScore?: number;
 }
 
 /** One deterministic theater/region surge assessment. */

@@ -73,6 +73,10 @@ Press `R` in the UI for a manual refresh and `S` for the detailed source-status 
 
 The current static caps follow or closely mirror the web client: 240 military aircraft, 700 civil aircraft, 900 vessels, 110 satellites, 24 launches, 70 natural events, 500 GPS cells, 220 grouped IODA markers, 240 grouped GDELT markers, and 900 near-zoom incident markers. Far zoom uses smaller prebuilt meshes and critical/high-priority incidents. Track vectors are independently capped. These are deliberate performance bounds; omitted points are not evidence of absence.
 
+## Verification/evidence terminology alignment
+
+The native slice continues to expose the backward-compatible `incident-correlation-v1` labels (`corroborated`, `single-source`, `inferred`, `contested`). Those labels mean deterministic evidence linkage only; they are not truth certification. The web console's `unified-evidence-confidence/v1` taxonomy adds explicit states such as unconfirmed, authoritative-coded, corrected/retracted lifecycle metadata, contextual observations, and unknown/not-applicable records. Native UI text should follow the same rule when it evolves: a publisher `verified` boolean is provenance metadata only, never independent confirmation; media attention and humanitarian metadata are never incident corroboration; transport/outage/environmental observations can support co-occurrence analysis but do not verify conflict incidents by proximity. Correction and retraction states require explicit publisher lifecycle metadata and must never be inferred from disagreement alone.
+
 ## Native limitations in this vertical slice
 
 - No live WarHeatMap websocket/API merge. Conflict incidents are embedded fallback plus normalized Map-of-Wars battle rows; the deterministic cross-source correlation pass now mirrors `incident-correlation-v1`.

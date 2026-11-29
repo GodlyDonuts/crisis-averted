@@ -1,5 +1,5 @@
 import { cellToLatLng, cellToParent, getHexagonEdgeLengthAvg, latLngToCell, UNITS } from "h3-js";
-import type { CategoryGroup, ConflictEvent, ConflictSourceFamily, SeverityKey } from "@/types/conflict";
+import type { CategoryGroup, ConflictEvent, ConflictSourceFamily, SeverityKey, UnifiedVerificationState } from "@/types/conflict";
 import { resolveIncidentOccurrenceWindow } from "@/lib/incidentTime";
 import { classifyIncidentSpatialPrecision, type IncidentSpatialPrecisionClass } from "@/lib/spatialPrecision";
 
@@ -124,6 +124,8 @@ export interface IncidentCluster {
   unverifiedCount: number;
   corroboratedCount: number;
   contestedCount: number;
+  /** Exact unified taxonomy distribution for members carrying batch-24 assessments; legacy/unassessed members count as unknown. */
+  verificationStateCounts: Record<UnifiedVerificationState, number>;
   precisionComposition: IncidentClusterPrecisionCount[];
   /** Members whose source spatial semantics require uncertainty/reference geometry. */
   spatiallyUncertainCount: number;
@@ -201,6 +203,19 @@ export interface IncidentClusterModel {
 }
 
 const SEVERITY_RANK: Record<SeverityKey, number> = { critical: 4, high: 3, medium: 2, low: 1 };
+const UNIFIED_STATES_FOR_CLUSTERING: UnifiedVerificationState[] = [
+  "unconfirmed",
+  "single-source",
+  "corroborated",
+  "confirmed-authoritative",
+  "contested",
+  "corrected",
+  "retracted",
+  "inferred",
+  "contextual",
+  "not-applicable",
+  "unknown",
+];
 
 interface IncidentH3Assignment {
   cells: Record<IncidentClusterResolution, string> | null;
@@ -308,6 +323,8 @@ function summarizeCluster(cell: string, resolution: IncidentClusterResolution, i
   const categoryCounts = new Map<string, IncidentClusterCategoryCount>();
   const sourceFamilyCounts: Partial<Record<ConflictSourceFamily, number>> = {};
   const precisionCounts = new Map<IncidentSpatialPrecisionClass, number>();
+  const verificationStateCounts = {} as Record<UnifiedVerificationState, number>;
+  for (const state of UNIFIED_STATES_FOR_CLUSTERING) verificationStateCounts[state] = 0;
   let maxSeverity: SeverityKey = "low";
   let verifiedCount = 0;
   let corroboratedCount = 0;
@@ -333,6 +350,7 @@ function summarizeCluster(cell: string, resolution: IncidentClusterResolution, i
     if (event.verified) verifiedCount += 1;
     if (event.incident?.confidence === "corroborated") corroboratedCount += 1;
     if (event.incident?.confidence === "contested") contestedCount += 1;
+    verificationStateCounts[event.evidenceAssessment?.state ?? "unknown"] += 1;
 
     const spatial = classifyIncidentSpatialPrecision(event);
     precisionCounts.set(spatial.precisionClass, (precisionCounts.get(spatial.precisionClass) ?? 0) + 1);
@@ -381,6 +399,7 @@ function summarizeCluster(cell: string, resolution: IncidentClusterResolution, i
     unverifiedCount: members.length - verifiedCount,
     corroboratedCount,
     contestedCount,
+    verificationStateCounts,
     precisionComposition,
     spatiallyUncertainCount,
     coarseSpatialCount,

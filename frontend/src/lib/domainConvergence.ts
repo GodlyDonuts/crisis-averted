@@ -22,6 +22,7 @@ import type {
   ReliefWebRecord,
 } from "@/types/conflict";
 import { resolveIncidentOccurrenceWindow } from "@/lib/incidentTime";
+import { verificationContextForIncident } from "@/lib/evidenceConfidence";
 
 /**
  * Deterministic, explainable multi-domain convergence intelligence (catalog batch 7).
@@ -1417,6 +1418,7 @@ export function analyzeDomainConvergence(
       independentFamilies,
       evidenceGaps: layers.gaps,
       uncertaintyNotes,
+      verificationContext: verificationContextForIncident(anchor.event),
       disclaimer: CONVERGENCE_DISCLAIMER,
     });
   }
@@ -1477,6 +1479,9 @@ export function buildConvergenceAnalystSummary(card: IncidentConvergenceCard, ev
     lines.push(`ANCHOR INCIDENT: ${card.eventId}`);
   }
   lines.push(`CLASSIFICATION: ${card.classification.toUpperCase()} — ${card.classificationReason}`);
+  if (card.verificationContext) {
+    lines.push(`INCIDENT VERIFICATION STATE: ${card.verificationContext.state} (${card.verificationContext.stateLabel}; evidence support ${card.verificationContext.supportScore}/100) — ${card.verificationContext.note}`);
+  }
   lines.push(`CONVERGENCE INDEX: ${card.convergenceIndex}/100 (ranking device, not a probability) · independent measurement families: ${card.independentFamilyCount}`);
   lines.push("");
   for (const alignment of card.domains) {
